@@ -545,7 +545,9 @@ p {
 }
 .topbar {
   flex: 0 0 auto;
-  height: 74px;
+  height: auto;
+  min-height: calc(74px + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
   display: flex;
   align-items: center;
   gap: 22px;
@@ -1284,8 +1286,9 @@ input[type="range"] {
     padding: 0 16px 10px;
   }
   .topbar {
-    height: 62px;
-    padding-top: env(safe-area-inset-top);
+    height: auto;
+    min-height: calc(62px + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
   }
   .history-buttons {
     display: none;
