@@ -6,6 +6,12 @@ import { readChunk, writeChunk } from "../cache/audioChunkCache.js";
 
 export const router = express.Router();
 
+// Server-side disk caching is OFF by default so the VPS stays stateless and
+// never fills disk space — audio is cached on the user's own device instead.
+// Set ENABLE_SERVER_AUDIO_CACHE=true only if you explicitly want disk chunks.
+const SERVER_DISK_CACHE_ENABLED =
+  process.env.ENABLE_SERVER_AUDIO_CACHE === "true";
+
 // GET /api/sources/:sourceId/stream/:trackId
 // The browser's <audio> tag sends Range headers when the user scrubs the
 // seek bar. We forward that Range to whichever provider owns the file and
@@ -30,8 +36,11 @@ router.get(
         const start = Math.max(0, track.size - suffixLen);
         range = `bytes=${start}-${track.size - 1}`;
       }
-      const cacheKey = `${source.url ?? source.shareUrl ?? source.id}:${track.providerFileId}:${range}`;
-      const cachedChunk = suffixMatch && track.size <= 0 ? null : await readChunk(cacheKey);
+      const cacheKey = `${source.url ?? source.shareUrl ?? source.folderId ?? source.id}:${track.providerFileId}:${range}`;
+      const cachedChunk =
+        !SERVER_DISK_CACHE_ENABLED || (suffixMatch && track.size <= 0)
+          ? null
+          : await readChunk(cacheKey);
       const resolvedMime = normalizeAudioMime(track.name, track.mimeType);
 
       if (cachedChunk) {
@@ -75,8 +84,10 @@ router.get(
       );
 
       const shouldCache =
+        SERVER_DISK_CACHE_ENABLED &&
         !(suffixMatch && track.size <= 0) &&
         result.statusCode === 206 &&
+        Number(result.contentLength) >= 64 * 1024 &&
         Number(result.contentLength) <= 1024 * 1024;
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -22,6 +22,12 @@ import {
   type SavedLocalLibraryMeta,
 } from "./offlineLocalLibrary";
 import { convertAudioBufferToPlayableWav } from "./audioFallback";
+import {
+  clearCachedLastTrack,
+  getCachedLastTrack,
+  MAX_LAST_TRACK_BYTES,
+  saveCachedLastTrack,
+} from "./lastTrackCache";
 
 // __API_BASE__ is injected at build time by Vite (see vite.config.ts).
 // In development the Vite proxy forwards /api → http://localhost:4000.
@@ -42,6 +48,7 @@ const CUSTOM_LIB_NAMES_KEY = "cloudsound.custom-lib-names";
 const AUTO_LIBS_ORDER_KEY = "cloudsound.auto-libs-order";
 const ACTIVE_SOURCE_KEY = "cloudsound.active-source";
 const LAST_SOURCE_ID_KEY = "cloudsound.last-source-id";
+const LAST_CACHED_TRACK_KEY = "cloudsound.last-cached-track";
 const USER_PROFILE_KEY = "cloudsound.user-profile";
 const REFRESH_TOKEN_KEY = "cloudsound.refresh-token";
 const VOLUME_KEY = "cloudsound.volume";
@@ -576,6 +583,13 @@ export default function Player() {
   const [currentMetadata, setCurrentMetadata] = useState<Metadata | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const lastTrackAbortRef = useRef<AbortController | null>(null);
+  const lastTrackTimerRef = useRef<number | null>(null);
+  const lastCachedKeyRef = useRef<string | null>(
+    typeof window !== "undefined"
+      ? localStorage.getItem(LAST_CACHED_TRACK_KEY)
+      : null,
+  );
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const mediaSourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
@@ -657,8 +671,80 @@ export default function Player() {
     });
   }
 
+  function cancelPendingLastTrackCache(): void {
+    if (lastTrackTimerRef.current !== null) {
+      window.clearTimeout(lastTrackTimerRef.current);
+      lastTrackTimerRef.current = null;
+    }
+    if (lastTrackAbortRef.current) {
+      lastTrackAbortRef.current.abort();
+      lastTrackAbortRef.current = null;
+    }
+  }
+
+  function scheduleLastTrackCache(
+    track: Track,
+    cacheKey: string,
+    url: string,
+    attempt: number,
+  ): void {
+    cancelPendingLastTrackCache();
+    if (track.size > 0 && track.size > MAX_LAST_TRACK_BYTES) return;
+    lastTrackTimerRef.current = window.setTimeout(() => {
+      lastTrackTimerRef.current = null;
+      if (attempt !== playbackAttemptRef.current) return;
+      const controller = new AbortController();
+      lastTrackAbortRef.current = controller;
+      void fetch(url, { signal: controller.signal })
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const contentLen = Number(res.headers.get("content-length") ?? 0);
+          if (contentLen > MAX_LAST_TRACK_BYTES) return null;
+          const blob = await res.blob();
+          if (
+            controller.signal.aborted ||
+            attempt !== playbackAttemptRef.current ||
+            blob.size === 0 ||
+            blob.size > MAX_LAST_TRACK_BYTES
+          ) {
+            return null;
+          }
+          const mime = resolveAudioMimeType(
+            track.name,
+            blob.type || track.mimeType,
+          );
+          const typedBlob =
+            blob.type === mime ? blob : blob.slice(0, blob.size, mime);
+          const saved = await saveCachedLastTrack(
+            cacheKey,
+            track.name,
+            mime,
+            typedBlob,
+          );
+          if (saved) {
+            lastCachedKeyRef.current = cacheKey;
+            try {
+              localStorage.setItem(LAST_CACHED_TRACK_KEY, cacheKey);
+            } catch {
+              // ignore storage errors
+            }
+          }
+          return null;
+        })
+        .catch(() => {
+          // Aborted or offline — safe to ignore
+        })
+        .finally(() => {
+          if (lastTrackAbortRef.current === controller) {
+            lastTrackAbortRef.current = null;
+          }
+        });
+    }, 1500);
+  }
+
   useEffect(() => {
     return () => {
+      cancelPendingLastTrackCache();
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
@@ -1546,6 +1632,10 @@ export default function Player() {
       navigator.mediaSession.playbackState = "none";
     }
     clearLocalObjectUrls();
+    cancelPendingLastTrackCache();
+    lastCachedKeyRef.current = null;
+    localStorage.removeItem(LAST_CACHED_TRACK_KEY);
+    void clearCachedLastTrack();
     localSessionsRef.current.clear();
     loadedSourcesRef.current = [];
     tracksRef.current = [];
@@ -1990,6 +2080,7 @@ export default function Player() {
     if (!audioRef.current) return;
 
     const attempt = ++playbackAttemptRef.current;
+    cancelPendingLastTrackCache();
     fallbackAttemptedForRef.current = null;
     fallbackPromiseRef.current = null;
     const trackLocal = getTrackLocalSession(track);
@@ -2039,9 +2130,46 @@ export default function Player() {
       return;
     }
 
+    const url = streamUrl(track);
+    const cacheKey = `${sourceKey || "remote"}:${remoteFileId}`;
+
+    if (lastCachedKeyRef.current === cacheKey) {
+      try {
+        const cachedBlob = await getCachedLastTrack(cacheKey);
+        if (attempt !== playbackAttemptRef.current || !audioRef.current) return;
+        if (cachedBlob) {
+          const mime = resolveAudioMimeType(
+            track.name,
+            cachedBlob.type || track.mimeType,
+          );
+          const playableBlob =
+            cachedBlob.type === mime
+              ? cachedBlob
+              : cachedBlob.slice(0, cachedBlob.size, mime);
+          const prevUrl = activeAudioUrlRef.current;
+          const nextUrl = URL.createObjectURL(playableBlob);
+          activeAudioUrlRef.current = nextUrl;
+          audioRef.current.src = nextUrl;
+          audioRef.current.load();
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          ensureIosAudioGraph();
+          audioRef.current.play().catch((err: unknown) => {
+            if ((err as { name?: string })?.name === "AbortError") return;
+            setIsPlaying(false);
+          });
+          setIsPlaying(true);
+          return;
+        }
+        // Key was stale (IndexedDB cleared externally); fall back to stream
+        lastCachedKeyRef.current = null;
+        localStorage.removeItem(LAST_CACHED_TRACK_KEY);
+      } catch {
+        lastCachedKeyRef.current = null;
+      }
+    }
+
     const prevUrl = activeAudioUrlRef.current;
     activeAudioUrlRef.current = null;
-    const url = streamUrl(track);
     audioRef.current.src = url;
     audioRef.current.load();
     if (prevUrl) URL.revokeObjectURL(prevUrl);
@@ -2055,6 +2183,7 @@ export default function Player() {
       });
     });
     setIsPlaying(true);
+    scheduleLastTrackCache(track, cacheKey, url, attempt);
   }
 
   function streamUrl(track: Track): string {
