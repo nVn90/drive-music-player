@@ -329,7 +329,11 @@ p {
 
 .app-shell {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 100vh;
+  height: 100dvh;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -930,7 +934,7 @@ p {
     );
   align-items: center;
   gap: 24px;
-  padding: 14px 28px calc(14px + env(safe-area-inset-bottom));
+  padding: 14px 28px calc(14px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid #353830;
   background: rgba(22, 23, 20, 0.98);
   touch-action: pan-x pan-y;
@@ -1252,7 +1256,7 @@ input[type="range"] {
   .player-bar {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
     gap: 14px;
-    padding: 12px 18px calc(12px + env(safe-area-inset-bottom));
+    padding: 12px 18px calc(12px + env(safe-area-inset-bottom, 0px));
   }
   .player-bar .volume-control {
     display: none !important;
@@ -1323,7 +1327,7 @@ input[type="range"] {
   .player-bar {
     grid-template-columns: 1fr;
     gap: 8px;
-    padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
   }
   .player-controls {
     order: 2;
@@ -2346,7 +2350,11 @@ input[type="range"] {
 /* ── Fullscreen Player Overlay (Spotify-Inspired Now Playing View) ── */
 .fullscreen-player-overlay {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  min-height: 100vh;
   z-index: 1000;
   overflow: hidden;
   display: flex;
@@ -4456,6 +4464,26 @@ input[type="range"] {
       max(20px, env(safe-area-inset-right, 0px))
       max(10px, env(safe-area-inset-bottom, 0px))
       max(20px, env(safe-area-inset-left, 0px));
+  }
+}
+
+/* ── iOS Standalone PWA Full-Height Fix (eliminates bottom gap above home indicator) ── */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html,
+  body {
+    height: 100vh;
+    min-height: 100vh;
+    min-height: 100lvh;
+  }
+  .app-shell {
+    bottom: auto;
+    height: 100vh;
+    min-height: 100lvh;
+  }
+  .fullscreen-player-overlay {
+    bottom: auto;
+    height: 100vh;
+    min-height: 100lvh;
   }
 }
 
