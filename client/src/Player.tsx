@@ -505,6 +505,9 @@ export default function Player() {
   const [showOtherProviders, setShowOtherProviders] = useState(false);
   const [isScanningDrive, setIsScanningDrive] = useState(false);
   const [isResyncing, setIsResyncing] = useState(false);
+  const [showRevokeModal, setShowRevokeModal] = useState(false);
+  const [isRevokingGoogle, setIsRevokingGoogle] = useState(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [connectionHistory, setConnectionHistory] = useState<Connection[]>(
     () => {
       try {
@@ -1458,7 +1461,34 @@ export default function Player() {
     localStorage.removeItem(CONNECTION_HISTORY_KEY);
   }
 
-  function disconnectLibrary(): void {
+  const hasGoogleAuth =
+    sourceAuthenticated ||
+    Boolean(
+      typeof window !== "undefined" && localStorage.getItem(REFRESH_TOKEN_KEY),
+    ) ||
+    sourceKey === ALL_DRIVE_SENTINEL ||
+    /drive\.google\.com/i.test(sourceKey);
+
+  function disconnectLibrary(options?: {
+    clearGoogleHistory?: boolean;
+    notice?: string;
+    skipServerCleanup?: boolean;
+  }): void {
+    const savedRefreshToken =
+      localStorage.getItem(REFRESH_TOKEN_KEY) ?? undefined;
+    const currentSourceId = sourceId ?? undefined;
+    if (!options?.skipServerCleanup && (savedRefreshToken || currentSourceId)) {
+      void fetch(`${API_BASE}/auth/google/revoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          refreshToken: savedRefreshToken,
+          sourceId: currentSourceId,
+          revokeToken: false,
+        }),
+      }).catch(() => {});
+    }
+
     playbackAttemptRef.current += 1;
     fallbackAttemptedForRef.current = null;
     fallbackPromiseRef.current = null;
@@ -1480,10 +1510,23 @@ export default function Player() {
     localStorage.removeItem(ACTIVE_SOURCE_KEY);
     localStorage.removeItem(REFRESH_TOKEN_KEY);
     localStorage.removeItem(USER_PROFILE_KEY);
+    if (options?.clearGoogleHistory) {
+      setConnectionHistory((prev) => {
+        const next = prev.filter(
+          (conn) =>
+            conn.url !== ALL_DRIVE_SENTINEL &&
+            !/drive\.google\.com/i.test(conn.url),
+        );
+        localStorage.setItem(CONNECTION_HISTORY_KEY, JSON.stringify(next));
+        return next;
+      });
+    }
     setLocalSession(null);
     setLoadedSources([]);
     setSourceId(null);
     setSourceKey("");
+    setSourceAuthenticated(false);
+    setAuthRequired(false);
     setTracks([]);
     setCurrent(null);
     setCurrentMetadata(null);
@@ -1494,18 +1537,64 @@ export default function Player() {
     setIsPlayerMinimized(false);
     setShowMobileQueue(false);
     setShowAddSourceModal(false);
+    setShowRevokeModal(false);
     setMobileSidebarOpen(false);
     setUserProfile(null);
     setLocalNotice(null);
+    setError(null);
+    setAuthNotice(options?.notice ?? null);
     setSelectedView("all");
     setSelectedSubfolder("");
     setShowFolderBar(false);
     navigate("/login");
   }
 
+  async function handleRevokeGoogleAccess(): Promise<void> {
+    if (isRevokingGoogle) return;
+    setIsRevokingGoogle(true);
+    const savedRefreshToken =
+      localStorage.getItem(REFRESH_TOKEN_KEY) ?? undefined;
+    const currentSourceId = sourceId ?? undefined;
+    let notice = "Signed out and cleared local Google Drive data.";
+    try {
+      const res = await fetch(`${API_BASE}/auth/google/revoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          refreshToken: savedRefreshToken,
+          sourceId: currentSourceId,
+          revokeToken: true,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          revoked?: boolean;
+          alreadyRevoked?: boolean;
+        };
+        if (data.revoked) {
+          notice = data.alreadyRevoked
+            ? "Google Drive access was already removed. Signed out cleanly."
+            : "Google Drive access revoked and signed out.";
+        }
+      }
+    } catch {
+      // Still sign out locally even if offline
+      notice =
+        "Signed out locally. You can also confirm revocation at myaccount.google.com/permissions.";
+    } finally {
+      setIsRevokingGoogle(false);
+      disconnectLibrary({
+        clearGoogleHistory: true,
+        notice,
+        skipServerCleanup: true,
+      });
+    }
+  }
+
   async function addSource(payload: AddSourcePayload): Promise<boolean> {
     const append = Boolean(payload.append);
     setError(null);
+    setAuthNotice(null);
     if (append) setAddSourceError(null);
     try {
       const res = await fetch(`${API_BASE}/sources`, {
@@ -3094,6 +3183,20 @@ export default function Player() {
                       </form>
                     )}
 
+                    {authNotice && (
+                      <p
+                        className="auth-notice-banner"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        <i
+                          className="fa-solid fa-circle-check"
+                          aria-hidden="true"
+                        />{" "}
+                        <span>{authNotice}</span>
+                      </p>
+                    )}
+
                     {error && (
                       <p
                         className="error-message"
@@ -3319,7 +3422,10 @@ export default function Player() {
                       </button>
                     </div>
                     <nav className="main-nav" aria-label="Main navigation">
-                      <button onClick={disconnectLibrary} className="nav-item">
+                      <button
+                        onClick={() => disconnectLibrary()}
+                        className="nav-item"
+                      >
                         <i className="fa-solid fa-house" /> Home
                       </button>
                       {/* <button className="nav-item">
@@ -3951,12 +4057,31 @@ export default function Player() {
                         className="sidebar-switch-btn"
                         onClick={() => {
                           setMobileSidebarOpen(false);
-                          disconnectLibrary();
+                          disconnectLibrary({
+                            notice: hasGoogleAuth
+                              ? "Signed out of Hymnora."
+                              : undefined,
+                          });
                         }}
                       >
                         <i className="fa-solid fa-arrow-right-from-bracket" />{" "}
-                        Switch / disconnect
+                        {hasGoogleAuth
+                          ? "Log out / switch"
+                          : "Switch / disconnect"}
                       </button>
+                      {hasGoogleAuth && (
+                        <button
+                          type="button"
+                          className="sidebar-switch-btn sidebar-revoke-btn"
+                          onClick={() => {
+                            setMobileSidebarOpen(false);
+                            setShowRevokeModal(true);
+                          }}
+                        >
+                          <i className="fa-solid fa-shield-halved" /> Remove
+                          Drive access
+                        </button>
+                      )}
                       {!isAppInstalled &&
                         (deferredInstallPrompt || isIosBrowser) && (
                           <button
@@ -4078,13 +4203,69 @@ export default function Player() {
                             </div>
                             <button
                               className="logout-btn"
-                              onClick={disconnectLibrary}
+                              onClick={() =>
+                                disconnectLibrary({
+                                  notice: hasGoogleAuth
+                                    ? "Signed out of Hymnora."
+                                    : undefined,
+                                })
+                              }
                             >
                               <i className="fa-solid fa-arrow-right-from-bracket" />{" "}
                               {localSession
                                 ? "Switch / Disconnect Folder"
-                                : "Logout Session"}
+                                : "Log out"}
                             </button>
+
+                            {hasGoogleAuth && (
+                              <section
+                                className="profile-permissions-card"
+                                aria-label="Google Drive permissions"
+                              >
+                                <div className="profile-permissions-head">
+                                  <span className="profile-permissions-status">
+                                    <span className="status-dot" /> Google Drive
+                                    connected (read-only)
+                                  </span>
+                                  <p>
+                                    Log out only signs out on this device. To
+                                    completely remove Hymnora&apos;s permission
+                                    from your Google Account, revoke access
+                                    below.
+                                  </p>
+                                </div>
+                                <div className="profile-permissions-actions">
+                                  <button
+                                    type="button"
+                                    className="revoke-access-btn"
+                                    disabled={isRevokingGoogle}
+                                    onClick={() => setShowRevokeModal(true)}
+                                  >
+                                    <i
+                                      className={
+                                        isRevokingGoogle
+                                          ? "fa-solid fa-spinner fa-spin"
+                                          : "fa-solid fa-shield-halved"
+                                      }
+                                      aria-hidden="true"
+                                    />{" "}
+                                    Remove Google Drive access
+                                  </button>
+                                  <a
+                                    href="https://myaccount.google.com/permissions"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="manage-google-link"
+                                  >
+                                    Manage on Google Account{" "}
+                                    <i
+                                      className="fa-solid fa-arrow-up-right-from-square"
+                                      aria-hidden="true"
+                                    />
+                                  </a>
+                                </div>
+                              </section>
+                            )}
                           </div>
                         }
                       />
@@ -6618,6 +6799,72 @@ export default function Player() {
                 </button>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {showRevokeModal && (
+        <div
+          className="drive-sheet-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="revoke-modal-title"
+          onClick={() => {
+            if (!isRevokingGoogle) setShowRevokeModal(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !isRevokingGoogle) {
+              setShowRevokeModal(false);
+            }
+          }}
+        >
+          <div className="drive-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="drive-sheet-handle" aria-hidden="true" />
+            <div className="drive-sheet-header">
+              <div className="drive-sheet-titles">
+                <h3 id="revoke-modal-title">Remove Google Drive access?</h3>
+                <p>
+                  This revokes Hymnora&apos;s read-only permission from your
+                  Google Account, clears cached tracks from the server, and
+                  signs you out of this device.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                aria-label="Close"
+                disabled={isRevokingGoogle}
+                onClick={() => setShowRevokeModal(false)}
+              >
+                <i className="fa-solid fa-xmark" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="revoke-modal-actions">
+              <button
+                type="button"
+                className="modal-btn-cancel"
+                disabled={isRevokingGoogle}
+                onClick={() => setShowRevokeModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="revoke-confirm-btn"
+                disabled={isRevokingGoogle}
+                onClick={() => void handleRevokeGoogleAccess()}
+              >
+                <i
+                  className={
+                    isRevokingGoogle
+                      ? "fa-solid fa-spinner fa-spin"
+                      : "fa-solid fa-shield-halved"
+                  }
+                  aria-hidden="true"
+                />{" "}
+                {isRevokingGoogle ? "Removing access…" : "Revoke & log out"}
+              </button>
+            </div>
           </div>
         </div>
       )}

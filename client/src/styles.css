@@ -4754,6 +4754,118 @@ input[type="range"] {
   }
 }
 
+/* ── Logout & Revoke Google Drive Access UI ── */
+.auth-notice-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(216, 243, 106, 0.35);
+  background: rgba(216, 243, 106, 0.08);
+  color: #d8f36a;
+  font: 13px/1.45 var(--font-sans);
+}
+.auth-notice-banner i {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.sidebar-revoke-btn {
+  border-color: rgba(233, 149, 125, 0.3);
+  color: #e9957d;
+  background: rgba(233, 149, 125, 0.05);
+}
+.sidebar-revoke-btn:hover {
+  border-color: #e9957d;
+  color: #ffb19f;
+  background: rgba(233, 149, 125, 0.12);
+}
+.profile-permissions-card {
+  width: min(100%, 460px);
+  margin-top: 22px;
+  padding: 16px 18px;
+  border-radius: 8px;
+  border: 1px solid #30342b;
+  background: #181a16;
+  text-align: left;
+  display: grid;
+  gap: 14px;
+}
+.profile-permissions-status {
+  display: inline-flex;
+  align-items: center;
+  font: 600 13px/1.3 var(--font-sans);
+  color: #e8ece1;
+  margin-bottom: 6px;
+}
+.profile-permissions-head p {
+  margin: 0;
+  font: 12.5px/1.45 var(--font-sans);
+  color: #9ea397;
+}
+.profile-permissions-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.revoke-access-btn,
+.revoke-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  border: 1px solid rgba(233, 149, 125, 0.42);
+  background: rgba(233, 149, 125, 0.12);
+  color: #ffb19f;
+  font: 600 13px/1.2 var(--font-sans);
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.revoke-access-btn:hover:not(:disabled),
+.revoke-confirm-btn:hover:not(:disabled) {
+  background: rgba(233, 149, 125, 0.22);
+  border-color: #ff9d86;
+}
+.revoke-access-btn:disabled,
+.revoke-confirm-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.manage-google-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 12.5px/1.2 var(--font-sans);
+  color: #b4baa9;
+  text-decoration: none;
+  padding: 8px 6px;
+}
+.manage-google-link:hover {
+  color: #d8f36a;
+  text-decoration: underline;
+}
+.revoke-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
+}
+.revoke-modal-actions .modal-btn-cancel {
+  padding: 10px 16px;
+  border-radius: 6px;
+}
+@media (max-width: 760px) {
+  .revoke-modal-actions {
+    flex-direction: column-reverse;
+  }
+  .revoke-modal-actions button {
+    width: 100%;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

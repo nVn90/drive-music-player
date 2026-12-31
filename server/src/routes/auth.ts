@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import { google } from 'googleapis';
+import * as store from '../db/memoryStore.js';
 
 export const router = express.Router();
 
@@ -108,5 +109,66 @@ router.get('/google/session', (req: Request, res: Response) => {
     name: session.name,
     email: session.email,
     picture: session.picture
+  });
+});
+
+// POST /api/auth/google/revoke
+// Revokes the user's OAuth refresh token directly with Google (removing Drive
+// read-only permission grant) and wipes all matching cached sources/tracks/
+// metadata from server memory.
+router.post('/google/revoke', async (req: Request, res: Response) => {
+  const { refreshToken, sourceId, revokeToken = true } = req.body as {
+    refreshToken?: string;
+    sourceId?: string;
+    revokeToken?: boolean;
+  };
+
+  let tokenToRevoke = refreshToken?.trim() || undefined;
+  let clearedSources = 0;
+
+  if (sourceId) {
+    try {
+      const source = store.getSource(sourceId);
+      if (!tokenToRevoke && source.refreshToken) {
+        tokenToRevoke = source.refreshToken;
+      }
+      if (store.removeSource(sourceId)) clearedSources += 1;
+    } catch {
+      // Source may already be cleared (e.g. after server restart)
+    }
+  }
+
+  if (tokenToRevoke) {
+    clearedSources += store.removeSourcesByRefreshToken(tokenToRevoke);
+    for (const [key, session] of completedSessions.entries()) {
+      if (session.refreshToken === tokenToRevoke) completedSessions.delete(key);
+    }
+  }
+
+  let revoked = false;
+  let alreadyRevoked = false;
+
+  if (revokeToken && tokenToRevoke) {
+    try {
+      const client = oauthClient();
+      await client.revokeToken(tokenToRevoke);
+      revoked = true;
+    } catch (err: unknown) {
+      const message = (err as Error)?.message ?? '';
+      if (/invalid_token|already/i.test(message)) {
+        revoked = true;
+        alreadyRevoked = true;
+      } else {
+        console.warn('Google token revoke warning:', message);
+      }
+    }
+  }
+
+  res.json({
+    ok: true,
+    revoked,
+    alreadyRevoked,
+    clearedSources,
+    googlePermissionsUrl: 'https://myaccount.google.com/permissions',
   });
 });

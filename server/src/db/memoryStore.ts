@@ -69,3 +69,23 @@ export function setMetadata(trackId: string, data: ParsedMetadata): void {
 export function getMetadata(trackId: string): ParsedMetadata | undefined {
   return trackMetadata.get(trackId);
 }
+
+export function removeSource(sourceId: string): boolean {
+  const existed = sources.delete(sourceId);
+  const tracks = tracksBySource.get(sourceId) ?? [];
+  for (const track of tracks) {
+    trackMetadata.delete(track.providerFileId);
+  }
+  tracksBySource.delete(sourceId);
+  return existed;
+}
+
+export function removeSourcesByRefreshToken(refreshToken: string): number {
+  let removed = 0;
+  for (const [id, source] of sources.entries()) {
+    if (source.refreshToken === refreshToken) {
+      if (removeSource(id)) removed += 1;
+    }
+  }
+  return removed;
+}
