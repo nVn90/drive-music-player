@@ -1,0 +1,10 @@
+node_modules
+dist
+.env
+.env.*
+.cache
+*.log
+npm-debug.log*
+.git
+.gitignore
+

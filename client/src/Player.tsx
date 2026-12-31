@@ -1,0 +1,6030 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Routes,
+  Route,
+  Navigate,
+  Link,
+  useNavigate,
+  useLocation,
+} from "react-router-dom";
+import {
+  extractLocalTrackMetadata,
+  listSavedLocalLibraries,
+  LocalPermissionError,
+  openLocalDirectoryPicker,
+  openLocalFileList,
+  removeSavedLocalLibrary,
+  resolveAudioMimeType,
+  restoreSavedLocalLibrary,
+  supportsDirectoryPicker,
+  type ExtractedLocalMetadata,
+  type LocalLibrarySession,
+  type SavedLocalLibraryMeta,
+} from "./offlineLocalLibrary";
+import { convertAudioBufferToPlayableWav } from "./audioFallback";
+
+// __API_BASE__ is injected at build time by Vite (see vite.config.ts).
+// In development the Vite proxy forwards /api → http://localhost:4000.
+// In production nginx proxies /api → the server container.
+const API_BASE: string =
+  typeof __API_BASE__ !== "undefined" ? __API_BASE__ : "/api";
+
+const CONNECTION_HISTORY_KEY = "cloudsound.connection-history";
+const MAX_CONNECTIONS = 5;
+const PENDING_AUTH_LINK_KEY = "cloudsound.pending-auth-link";
+const LIKED_TRACKS_KEY = "cloudsound.liked-tracks";
+const PLAYLISTS_KEY = "cloudsound.playlists";
+const TRACK_ORDERS_KEY = "cloudsound.track-orders";
+const REMOVED_AUTO_LIBS_KEY = "cloudsound.removed-auto-libs";
+const CUSTOM_LIB_NAMES_KEY = "cloudsound.custom-lib-names";
+const AUTO_LIBS_ORDER_KEY = "cloudsound.auto-libs-order";
+const ACTIVE_SOURCE_KEY = "cloudsound.active-source";
+const USER_PROFILE_KEY = "cloudsound.user-profile";
+const REFRESH_TOKEN_KEY = "cloudsound.refresh-token";
+const VOLUME_KEY = "cloudsound.volume";
+const DEFAULT_VOLUME = 0.2;
+
+// ─── Domain types ────────────────────────────────────────────────────────────
+
+interface Track {
+  providerFileId: string;
+  /** Original file identifier inside the provider/session when merged across multiple folders. */
+  remoteFileId?: string;
+  /** Source id on the backend when multiple server/cloud sources are merged. */
+  trackSourceId?: string;
+  /** Local offline session id when one or more local folders are merged. */
+  localSessionId?: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  /** Slash-separated subfolder path, e.g. "Rock/2024". Empty string for root-level files. */
+  folderPath?: string;
+}
+
+interface LoadedSourceEntry {
+  id: string;
+  kind: "local" | "remote";
+  label: string;
+  key: string;
+  trackCount: number;
+  isFileOnly?: boolean;
+}
+
+interface Metadata {
+  title?: string;
+  artist?: string;
+  album?: string;
+  genre?: string[];
+  year?: number;
+  codec?: string;
+  lossless?: boolean;
+  sampleRate?: number;
+  bitsPerSample?: number;
+  bitrate?: number;
+  numberOfChannels?: number;
+  hasArt?: boolean;
+  artUrl?: string;
+}
+
+interface Playlist {
+  id: string;
+  name: string;
+  trackIds: string[];
+}
+
+interface Connection {
+  url: string;
+  connectedAt: number;
+}
+
+interface TrackOrders {
+  [sourceKey: string]: string[];
+}
+
+type SortMode = "custom" | "name-asc" | "name-desc";
+type RepeatMode = "none" | "all" | "one";
+
+// ─── Component ───────────────────────────────────────────────────────────────
+
+export default function Player() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [sourceId, setSourceId] = useState<string | null>(null);
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [current, setCurrent] = useState<Track | null>(null);
+  const [linkInput, setLinkInput] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem(VOLUME_KEY);
+      if (saved !== null) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_VOLUME;
+  });
+  const [isMuted, setIsMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [decodingStatus, setDecodingStatus] = useState<string | null>(null);
+  const [showNowPlayingRail, setShowNowPlayingRail] = useState(true);
+  const [showMobileQueue, setShowMobileQueue] = useState(false);
+  const [likedTrackIds, setLikedTrackIds] = useState<string[]>(() => {
+    try {
+      return JSON.parse(
+        localStorage.getItem(LIKED_TRACKS_KEY) ?? "[]",
+      ) as string[];
+    } catch {
+      return [];
+    }
+  });
+  const [playlists, setPlaylists] = useState<Playlist[]>(() => {
+    try {
+      return JSON.parse(
+        localStorage.getItem(PLAYLISTS_KEY) ?? "[]",
+      ) as Playlist[];
+    } catch {
+      return [];
+    }
+  });
+  const [selectedView, setSelectedView] = useState("all");
+  const [selectedSubfolder, setSelectedSubfolder] = useState("");
+  const [showFolderBar, setShowFolderBar] = useState(false);
+  const [shuffle, setShuffle] = useState(false);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>("none");
+  const [sortMode, setSortMode] = useState<SortMode>("custom");
+  const [sourceKey, setSourceKey] = useState<string>(() => {
+    return localStorage.getItem(ACTIVE_SOURCE_KEY) || "";
+  });
+  const [isInitializing, setIsInitializing] = useState(true);
+  const [localSession, setLocalSession] = useState<LocalLibrarySession | null>(
+    null,
+  );
+  const [savedLocalLibraries, setSavedLocalLibraries] = useState<
+    SavedLocalLibraryMeta[]
+  >([]);
+  const [localPermissionPrompt, setLocalPermissionPrompt] = useState<{
+    id: string;
+    label: string;
+  } | null>(null);
+  const [isLoadingLocal, setIsLoadingLocal] = useState(false);
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true,
+  );
+  const [userProfile, setUserProfile] = useState<{
+    name?: string;
+    email?: string;
+    picture?: string;
+  } | null>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(USER_PROFILE_KEY) ?? "null");
+    } catch {
+      return null;
+    }
+  });
+
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const filesInputRef = useRef<HTMLInputElement | null>(null);
+  const localPickAppendRef = useRef(false);
+  const localSessionsRef = useRef<Map<string, LocalLibrarySession>>(new Map());
+  const tracksRef = useRef<Track[]>([]);
+  const loadedSourcesRef = useRef<LoadedSourceEntry[]>([]);
+  const [loadedSources, setLoadedSources] = useState<LoadedSourceEntry[]>([]);
+  const [showAddSourceModal, setShowAddSourceModal] = useState(false);
+  const [insidePathInput, setInsidePathInput] = useState("");
+  const [isAddingSource, setIsAddingSource] = useState(false);
+  const [addSourceError, setAddSourceError] = useState<string | null>(null);
+  const activeAudioUrlRef = useRef<string | null>(null);
+  const playbackAttemptRef = useRef(0);
+  const fallbackAttemptedForRef = useRef<string | null>(null);
+  const fallbackPromiseRef = useRef<{
+    fileId: string;
+    promise: Promise<boolean>;
+  } | null>(null);
+  const fsArtistWrapRef = useRef<HTMLParagraphElement | null>(null);
+  const fsArtistTextRef = useRef<HTMLSpanElement | null>(null);
+  const [fsArtistMarquee, setFsArtistMarquee] = useState<{
+    active: boolean;
+    distance: number;
+    duration: number;
+  }>({ active: false, distance: 0, duration: 8 });
+  const localMetadataCacheRef = useRef<Map<string, ExtractedLocalMetadata>>(
+    new Map(),
+  );
+  const [trackListContainer, setTrackListContainer] =
+    useState<HTMLDivElement | null>(null);
+  const [listViewportHeight, setListViewportHeight] = useState(480);
+  const [listViewportWidth, setListViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1024,
+  );
+  const [listScrollTop, setListScrollTop] = useState(0);
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<{
+    prompt: () => Promise<void>;
+    userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+  } | null>(null);
+  const [isAppInstalled, setIsAppInstalled] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return (
+      window.matchMedia?.("(display-mode: standalone)").matches === true ||
+      Boolean((navigator as Navigator & { standalone?: boolean }).standalone)
+    );
+  });
+  const [showIosInstallTip, setShowIosInstallTip] = useState(false);
+
+  const touchStartRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    isRange: boolean;
+  } | null>(null);
+  const lastArtTapRef = useRef(0);
+
+  function captureTouchStart(e: React.TouchEvent): void {
+    const touch = e.touches[0];
+    if (!touch) return;
+    const target = e.target as HTMLElement | null;
+    const isRange =
+      target?.tagName === "INPUT" &&
+      (target as HTMLInputElement).type === "range";
+    touchStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      time: Date.now(),
+      isRange,
+    };
+  }
+
+  function readTouchDelta(
+    e: React.TouchEvent,
+  ): { dx: number; dy: number; startX: number; isRange: boolean } | null {
+    const start = touchStartRef.current;
+    const touch = e.changedTouches[0];
+    touchStartRef.current = null;
+    if (!start || !touch) return null;
+    return {
+      dx: touch.clientX - start.x,
+      dy: touch.clientY - start.y,
+      startX: start.x,
+      isRange: start.isRange,
+    };
+  }
+
+  const isIosBrowser = useMemo(() => {
+    if (typeof navigator === "undefined") return false;
+    return /iphone|ipad|ipod/i.test(navigator.userAgent);
+  }, []);
+
+  async function handleInstallApp(): Promise<void> {
+    if (deferredInstallPrompt) {
+      await deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice.outcome === "accepted") {
+        setDeferredInstallPrompt(null);
+        setIsAppInstalled(true);
+      }
+      return;
+    }
+    if (isIosBrowser && !isAppInstalled) {
+      setShowIosInstallTip((prev) => !prev);
+    }
+  }
+
+  async function refreshSavedLocalLibraries(): Promise<void> {
+    const libs = await listSavedLocalLibraries();
+    setSavedLocalLibraries(libs);
+  }
+
+  function clearLocalObjectUrls(): void {
+    if (activeAudioUrlRef.current) {
+      URL.revokeObjectURL(activeAudioUrlRef.current);
+      activeAudioUrlRef.current = null;
+    }
+    for (const meta of localMetadataCacheRef.current.values()) {
+      if (meta.artUrl) URL.revokeObjectURL(meta.artUrl);
+    }
+    localMetadataCacheRef.current.clear();
+  }
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    const onBeforeInstallPrompt = (event: Event) => {
+      event.preventDefault();
+      setDeferredInstallPrompt(
+        event as unknown as {
+          prompt: () => Promise<void>;
+          userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+        },
+      );
+    };
+    const onAppInstalled = () => {
+      setDeferredInstallPrompt(null);
+      setIsAppInstalled(true);
+      setShowIosInstallTip(false);
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+    window.addEventListener("appinstalled", onAppInstalled);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+      window.removeEventListener("appinstalled", onAppInstalled);
+      clearLocalObjectUrls();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => setListViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!trackListContainer) return;
+    const measure = () => {
+      const rect = trackListContainer.getBoundingClientRect();
+      if (rect.height > 0) setListViewportHeight(rect.height);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(trackListContainer);
+    return () => observer.disconnect();
+  }, [trackListContainer]);
+
+  useEffect(() => {
+    setSelectedSubfolder("");
+  }, [selectedView]);
+
+  useEffect(() => {
+    void refreshSavedLocalLibraries();
+    const active = localStorage.getItem(ACTIVE_SOURCE_KEY);
+    const savedRefreshToken =
+      localStorage.getItem(REFRESH_TOKEN_KEY) ?? undefined;
+    if (
+      active &&
+      (active.startsWith("local-fsa:") || active.startsWith("local-idb:"))
+    ) {
+      restoreSavedLocalLibrary(active, false)
+        .then((session) => {
+          activateLocalSession(session);
+        })
+        .catch((err: unknown) => {
+          if (err instanceof LocalPermissionError) {
+            setLocalPermissionPrompt({ id: err.libraryId, label: err.label });
+          } else {
+            localStorage.removeItem(ACTIVE_SOURCE_KEY);
+          }
+        })
+        .finally(() => {
+          setIsInitializing(false);
+        });
+    } else if (active) {
+      void addSource({
+        url: active,
+        shareUrl: active,
+        folderId: active,
+        refreshToken: savedRefreshToken,
+      }).finally(() => {
+        setIsInitializing(false);
+      });
+    } else {
+      setIsInitializing(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const [trackOrders, setTrackOrders] = useState<TrackOrders>(() => {
+    try {
+      return JSON.parse(
+        localStorage.getItem(TRACK_ORDERS_KEY) ?? "{}",
+      ) as TrackOrders;
+    } catch {
+      return {};
+    }
+  });
+  const [removedAutoLibs, setRemovedAutoLibs] = useState<string[]>(() => {
+    try {
+      return JSON.parse(
+        localStorage.getItem(REMOVED_AUTO_LIBS_KEY) ?? "[]",
+      ) as string[];
+    } catch {
+      return [];
+    }
+  });
+  const [openSidebarOptionsId, setOpenSidebarOptionsId] = useState<
+    string | null
+  >(null);
+  const [reorderMode, setReorderMode] = useState(false);
+  const [sidebarDragKey, setSidebarDragKey] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [customLibNames, setCustomLibNames] = useState<Record<string, string>>(
+    () => {
+      try {
+        return JSON.parse(
+          localStorage.getItem(CUSTOM_LIB_NAMES_KEY) ?? "{}",
+        ) as Record<string, string>;
+      } catch {
+        return {};
+      }
+    },
+  );
+  const [autoLibsOrder, setAutoLibsOrder] = useState<string[]>(() => {
+    try {
+      return JSON.parse(
+        localStorage.getItem(AUTO_LIBS_ORDER_KEY) ?? "[]",
+      ) as string[];
+    } catch {
+      return [];
+    }
+  });
+  const [pendingAutoOrder, setPendingAutoOrder] = useState<string[]>([]);
+  const [pendingPlaylists, setPendingPlaylists] = useState<Playlist[]>([]);
+  const [trackReorderMode, setTrackReorderMode] = useState(false);
+  const [trackOrderSnapshot, setTrackOrderSnapshot] = useState<string[]>([]);
+  const [draggedTrackId, setDraggedTrackId] = useState<string | null>(null);
+  const [dropTargetTrackId, setDropTargetTrackId] = useState<string | null>(
+    null,
+  );
+  const pointerDragState = useRef<{
+    pointerId: number;
+    trackId: string;
+    targetId: string | null;
+  } | null>(null);
+  const [isPlayerMaximized, setIsPlayerMaximized] = useState(false);
+  const [isPlayerMinimized, setIsPlayerMinimized] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [sourceAuthenticated, setSourceAuthenticated] = useState(false);
+  const [authFolderId, setAuthFolderId] = useState("");
+  const [pendingAuthLink, setPendingAuthLink] = useState("");
+  const [connectionHistory, setConnectionHistory] = useState<Connection[]>(
+    () => {
+      try {
+        const saved = JSON.parse(
+          localStorage.getItem(CONNECTION_HISTORY_KEY) ?? "[]",
+        ) as unknown;
+        return Array.isArray(saved) ? (saved as Connection[]) : [];
+      } catch {
+        return [];
+      }
+    },
+  );
+  // ── Modal & popover state ──────────────────────────────────────────────────
+  const [showPlaylistModal, setShowPlaylistModal] = useState(false);
+  const [newPlaylistName, setNewPlaylistName] = useState("");
+  /** When the modal is opened from a track's popover, we stash the track here
+   *  so we can auto-add it to the new playlist on creation. */
+  const [modalPendingTrack, setModalPendingTrack] = useState<Track | null>(
+    null,
+  );
+  /** providerFileId of the track whose playlist popover is currently open. */
+  const [openPopoverTrackId, setOpenPopoverTrackId] = useState<string | null>(
+    null,
+  );
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [currentMetadata, setCurrentMetadata] = useState<Metadata | null>(null);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const pausedPositionRef = useRef<number>(0);
+  const pendingSeekRef = useRef<number | null>(null);
+
+  function getTrackLocalSession(
+    track: Track | null | undefined,
+  ): LocalLibrarySession | null {
+    if (!track) return localSession;
+    if (track.localSessionId) {
+      return localSessionsRef.current.get(track.localSessionId) ?? null;
+    }
+    return localSession;
+  }
+
+  function getTrackSourceId(track: Track | null | undefined): string | null {
+    return track?.trackSourceId ?? sourceId;
+  }
+
+  function getTrackRemoteFileId(track: Track | null | undefined): string {
+    return track?.remoteFileId ?? track?.providerFileId ?? "";
+  }
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(VOLUME_KEY, String(volume));
+    } catch {
+      // ignore storage errors
+    }
+    if (audioRef.current) {
+      audioRef.current.volume = isMuted ? 0 : volume;
+    }
+  }, [volume, isMuted]);
+
+  useEffect(() => {
+    const measure = () => {
+      const wrap = fsArtistWrapRef.current;
+      const text = fsArtistTextRef.current;
+      if (!wrap || !text) {
+        setFsArtistMarquee({ active: false, distance: 0, duration: 8 });
+        return;
+      }
+      const overflow = Math.ceil(text.scrollWidth - wrap.clientWidth);
+      if (overflow > 4) {
+        // ~16 px/s readable scroll pace plus start/end pauses
+        const duration = Math.max(
+          11,
+          Math.min(45, Math.round(overflow / 16 + 6)),
+        );
+        setFsArtistMarquee({ active: true, distance: overflow, duration });
+      } else {
+        setFsArtistMarquee({ active: false, distance: 0, duration: 8 });
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(measure);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && fsArtistWrapRef.current) {
+      observer = new ResizeObserver(measure);
+      observer.observe(fsArtistWrapRef.current);
+    }
+    window.addEventListener("resize", measure);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [current, currentMetadata, isPlayerMaximized]);
+
+  useEffect(() => {
+    setCurrentMetadata(null);
+    if (!current || !sourceId) return;
+    let cancelled = false;
+
+    const trackLocal = getTrackLocalSession(current);
+    const remoteFileId = getTrackRemoteFileId(current);
+
+    if (trackLocal) {
+      const cached = localMetadataCacheRef.current.get(current.providerFileId);
+      if (cached) {
+        setCurrentMetadata(sanitizeMetadata(cached));
+        return;
+      }
+      const loadLocalMeta = async () => {
+        try {
+          const file = await trackLocal.getFile(remoteFileId);
+          if (!file || cancelled) return;
+          const meta = await extractLocalTrackMetadata(file);
+          if (cancelled) {
+            if (meta.artUrl) URL.revokeObjectURL(meta.artUrl);
+            return;
+          }
+          localMetadataCacheRef.current.set(current.providerFileId, meta);
+          setCurrentMetadata(sanitizeMetadata(meta));
+        } catch (err) {
+          console.error("Failed to extract local metadata", err);
+        }
+      };
+      void loadLocalMeta();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const trackSid = getTrackSourceId(current);
+    if (!trackSid) return;
+
+    const fetchMetadata = async () => {
+      try {
+        const res = await fetch(
+          `${API_BASE}/sources/${trackSid}/metadata/${encodeURIComponent(remoteFileId)}`,
+        );
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          setCurrentMetadata(sanitizeMetadata(data as Metadata));
+        }
+      } catch (err) {
+        console.error("Failed to fetch metadata", err);
+      }
+    };
+    void fetchMetadata();
+    return () => {
+      cancelled = true;
+    };
+  }, [current, sourceId, localSession]);
+
+  function skipBy(seconds: number): void {
+    const audio = audioRef.current;
+    if (!audio || !current) return;
+    const maxTime = Number.isFinite(audio.duration)
+      ? audio.duration
+      : duration || 0;
+    const nextTime = Math.max(
+      0,
+      Math.min(maxTime, (audio.currentTime || currentTime) + seconds),
+    );
+    audio.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  }
+
+  function cyclePlaybackRate(): void {
+    const rates = [0.75, 1, 1.25, 1.5];
+    const next = rates[(rates.indexOf(playbackRate) + 1) % rates.length] ?? 1;
+    setPlaybackRate(next);
+    if (audioRef.current) audioRef.current.playbackRate = next;
+  }
+
+  function toggleMute(): void {
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    if (audioRef.current) {
+      audioRef.current.volume = nextMuted ? 0 : volume || DEFAULT_VOLUME;
+    }
+  }
+
+  useEffect(() => {
+    if (!isPlayerMaximized) setShowMobileQueue(false);
+  }, [isPlayerMaximized]);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, current]);
+
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (e.key === "Escape" && isPlayerMaximized) {
+        setIsPlayerMaximized(false);
+        return;
+      }
+      if (isEditing || !sourceId) return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlayback();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        skipBy(10);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        skipBy(-10);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        const nextVol = Math.min(1, Number((volume + 0.05).toFixed(2)));
+        setVolume(nextVol);
+        setIsMuted(false);
+        if (audioRef.current) audioRef.current.volume = nextVol;
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const nextVol = Math.max(0, Number((volume - 0.05).toFixed(2)));
+        setVolume(nextVol);
+        setIsMuted(nextVol === 0);
+        if (audioRef.current) audioRef.current.volume = nextVol;
+      } else if (e.key === "m" || e.key === "M") {
+        toggleMute();
+      } else if (e.key === "n" || e.key === "N") {
+        playNext();
+      } else if (e.key === "p" || e.key === "P") {
+        playPrev();
+      } else if ((e.key === "f" || e.key === "F") && current) {
+        setIsPlayerMaximized((prev) => !prev);
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  });
+
+  function rememberConnection(link: string | undefined): void {
+    if (!link) return;
+    setConnectionHistory((prev) => {
+      const nextHistory: Connection[] = [
+        { url: link, connectedAt: Date.now() },
+        ...prev.filter((connection) => connection.url !== link),
+      ].slice(0, MAX_CONNECTIONS);
+      localStorage.setItem(CONNECTION_HISTORY_KEY, JSON.stringify(nextHistory));
+      return nextHistory;
+    });
+  }
+
+  function persistLiked(nextIds: string[]): void {
+    setLikedTrackIds(nextIds);
+    localStorage.setItem(LIKED_TRACKS_KEY, JSON.stringify(nextIds));
+  }
+
+  function persistPlaylists(nextPlaylists: Playlist[]): void {
+    setPlaylists(nextPlaylists);
+    localStorage.setItem(PLAYLISTS_KEY, JSON.stringify(nextPlaylists));
+  }
+
+  function persistRemovedAutoLibs(next: string[]): void {
+    setRemovedAutoLibs(next);
+    localStorage.setItem(REMOVED_AUTO_LIBS_KEY, JSON.stringify(next));
+  }
+
+  function persistCustomLibNames(names: Record<string, string>): void {
+    setCustomLibNames(names);
+    localStorage.setItem(CUSTOM_LIB_NAMES_KEY, JSON.stringify(names));
+  }
+
+  function persistAutoLibsOrder(order: string[]): void {
+    setAutoLibsOrder(order);
+    localStorage.setItem(AUTO_LIBS_ORDER_KEY, JSON.stringify(order));
+  }
+
+  /** Returns the user-visible display name for an auto-lib key. */
+  function libDisplayName(libKey: string): string {
+    if (libKey === "__misc__") return customLibNames["__misc__"] ?? "Misc";
+    return customLibNames[libKey] ?? libKey;
+  }
+
+  function saveTrackOrder(nextOrder: string[], key = sourceKey): void {
+    const activeKey =
+      key || sourceKey || localStorage.getItem(ACTIVE_SOURCE_KEY) || "default";
+    const nextOrders: TrackOrders = { ...trackOrders, [activeKey]: nextOrder };
+    setTrackOrders(nextOrders);
+    localStorage.setItem(TRACK_ORDERS_KEY, JSON.stringify(nextOrders));
+  }
+
+  /** Open the "New Playlist" modal, optionally pre-associating a track. */
+  function openPlaylistModal(track: Track | null = null): void {
+    setModalPendingTrack(track);
+    setNewPlaylistName("");
+    setShowPlaylistModal(true);
+    setOpenPopoverTrackId(null);
+  }
+
+  /** Confirm creation from the modal form. */
+  function confirmCreatePlaylist(): void {
+    const name = newPlaylistName.trim();
+    if (!name) return;
+    const initialTrackIds: string[] = [];
+    if (modalPendingTrack)
+      initialTrackIds.push(modalPendingTrack.providerFileId);
+    else if (current) initialTrackIds.push(current.providerFileId);
+    const playlist: Playlist = {
+      id: crypto.randomUUID(),
+      name,
+      trackIds: initialTrackIds,
+    };
+    persistPlaylists([...playlists, playlist]);
+    setSelectedView(playlist.id);
+    setShowPlaylistModal(false);
+    setNewPlaylistName("");
+    setModalPendingTrack(null);
+  }
+
+  /** Add a specific track to a playlist (used from the per-track popover). */
+  function addTrackToPlaylist(track: Track, playlistId: string): void {
+    persistPlaylists(
+      playlists.map((playlist) =>
+        playlist.id === playlistId &&
+        !playlist.trackIds.includes(track.providerFileId)
+          ? {
+              ...playlist,
+              trackIds: [...playlist.trackIds, track.providerFileId],
+            }
+          : playlist,
+      ),
+    );
+    setOpenPopoverTrackId(null);
+  }
+
+  /** Remove a specific track from a playlist (used from the per-track popover). */
+  function removeTrackFromPlaylist(track: Track, playlistId: string): void {
+    persistPlaylists(
+      playlists.map((playlist) =>
+        playlist.id === playlistId
+          ? {
+              ...playlist,
+              trackIds: playlist.trackIds.filter(
+                (id) => id !== track.providerFileId,
+              ),
+            }
+          : playlist,
+      ),
+    );
+    setOpenPopoverTrackId(null);
+  }
+
+  function removeFromCurrentList(track: Track): void {
+    if (selectedPlaylist) {
+      persistPlaylists(
+        playlists.map((playlist) =>
+          playlist.id === selectedPlaylist.id
+            ? {
+                ...playlist,
+                trackIds: playlist.trackIds.filter(
+                  (id) => id !== track.providerFileId,
+                ),
+              }
+            : playlist,
+        ),
+      );
+    } else if (selectedView === "liked") {
+      toggleLike(track);
+    }
+  }
+
+  /** Remove an auto-library from the sidebar (tracks still in All Songs). */
+  function removeAutoLibrary(libKey: string): void {
+    const next = [...removedAutoLibs, libKey];
+    persistRemovedAutoLibs(next);
+    if (selectedView === `auto:${libKey}`) setSelectedView("all");
+  }
+
+  /** Delete a user-created playlist (tracks still in All Songs). */
+  function deletePlaylist(playlistId: string): void {
+    persistPlaylists(playlists.filter((p) => p.id !== playlistId));
+    if (selectedView === playlistId) setSelectedView("all");
+    setOpenSidebarOptionsId(null);
+  }
+
+  /** Begin inline rename of a library or playlist. */
+  function startRename(id: string, currentName: string): void {
+    setRenamingId(id);
+    setRenameValue(currentName);
+    setOpenSidebarOptionsId(null);
+  }
+
+  /** Commit the in-progress rename. */
+  function commitRename(): void {
+    if (!renamingId) return;
+    const trimmed = renameValue.trim();
+    if (!trimmed) {
+      setRenamingId(null);
+      return;
+    }
+    if (renamingId.startsWith("auto:")) {
+      const libKey = renamingId.slice(5);
+      persistCustomLibNames({ ...customLibNames, [libKey]: trimmed });
+    } else if (renamingId.startsWith("playlist:")) {
+      const playlistId = renamingId.slice(9);
+      persistPlaylists(
+        playlists.map((p) =>
+          p.id === playlistId ? { ...p, name: trimmed } : p,
+        ),
+      );
+    }
+    setRenamingId(null);
+  }
+
+  /** Enter reorder mode — snapshot the current visible order as pending. */
+  function enterReorderMode(): void {
+    const available = autoLibraries.filter((k) => !removedAutoLibs.includes(k));
+    const ordered = autoLibsOrder.filter((k) => available.includes(k));
+    const unordered = available.filter((k) => !autoLibsOrder.includes(k));
+    setPendingAutoOrder([...ordered, ...unordered]);
+    setPendingPlaylists([...playlists]);
+    setReorderMode(true);
+  }
+
+  /** Persist the pending order and exit reorder mode. */
+  function saveReorder(): void {
+    persistAutoLibsOrder(pendingAutoOrder);
+    persistPlaylists(pendingPlaylists);
+    setReorderMode(false);
+  }
+
+  function reorderSidebarAutoLib(fromKey: string, toKey: string): void {
+    if (fromKey === toKey) return;
+    const arr = [...pendingAutoOrder];
+    const fi = arr.indexOf(fromKey);
+    const ti = arr.indexOf(toKey);
+    if (fi < 0 || ti < 0) return;
+    arr.splice(fi, 1);
+    arr.splice(ti, 0, fromKey);
+    setPendingAutoOrder(arr);
+  }
+
+  function reorderSidebarPlaylist(fromId: string, toId: string): void {
+    if (fromId === toId) return;
+    const arr = [...pendingPlaylists];
+    const fi = arr.findIndex((p) => p.id === fromId);
+    const ti = arr.findIndex((p) => p.id === toId);
+    if (fi < 0 || ti < 0) return;
+    const [item] = arr.splice(fi, 1);
+    arr.splice(ti, 0, item);
+    setPendingPlaylists(arr);
+  }
+
+  function moveSidebarAutoLib(libKey: string, direction: "up" | "down"): void {
+    const arr = [...pendingAutoOrder];
+    const idx = arr.indexOf(libKey);
+    if (idx < 0) return;
+    const targetIdx = direction === "up" ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= arr.length) return;
+    arr.splice(idx, 1);
+    arr.splice(targetIdx, 0, libKey);
+    setPendingAutoOrder(arr);
+  }
+
+  function moveSidebarPlaylist(
+    playlistId: string,
+    direction: "up" | "down",
+  ): void {
+    const arr = [...pendingPlaylists];
+    const idx = arr.findIndex((p) => p.id === playlistId);
+    if (idx < 0) return;
+    const targetIdx = direction === "up" ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= arr.length) return;
+    const [item] = arr.splice(idx, 1);
+    arr.splice(targetIdx, 0, item);
+    setPendingPlaylists(arr);
+  }
+
+  function toggleLike(track: Track | null = current): void {
+    if (!track) return;
+    const trackId = track.providerFileId;
+    const nextIds = likedTrackIds.includes(trackId)
+      ? likedTrackIds.filter((id) => id !== trackId)
+      : [...likedTrackIds, trackId];
+    persistLiked(nextIds);
+  }
+
+  interface AddSourcePayload {
+    url?: string;
+    shareUrl?: string;
+    folderId?: string;
+    refreshToken?: string;
+    append?: boolean;
+  }
+
+  function deriveSourceLabel(rawInput: string): string {
+    const cleaned = rawInput.trim().replace(/^["']|["']$/g, "");
+    if (!cleaned) return "Library";
+    if (/drive\.google\.com/i.test(cleaned)) return "Google Drive";
+    if (/1drv\.ms|onedrive\.live\.com|sharepoint\.com/i.test(cleaned)) {
+      return "OneDrive";
+    }
+    if (/mega\.nz/i.test(cleaned)) return "Mega";
+    const withoutQuery = cleaned.split(/[?#]/)[0];
+    const parts = withoutQuery.split(/[/\\]+/).filter(Boolean);
+    if (parts.length > 0) {
+      const last = parts[parts.length - 1];
+      if (!/^[a-zA-Z]:$/.test(last)) return last;
+    }
+    return cleaned;
+  }
+
+  function prefixFolderPath(
+    folderPath: string | undefined,
+    prefix: string,
+  ): string {
+    const cleanPrefix = prefix.trim();
+    if (!cleanPrefix) return folderPath ?? "";
+    if (!folderPath) return cleanPrefix;
+    if (
+      folderPath === cleanPrefix ||
+      folderPath.startsWith(`${cleanPrefix}/`)
+    ) {
+      return folderPath;
+    }
+    return `${cleanPrefix}/${folderPath}`;
+  }
+
+  function makeUniqueLibraryLabel(
+    desiredLabel: string,
+    existingSources: LoadedSourceEntry[],
+  ): string {
+    const base = desiredLabel.trim() || "Library";
+    const used = new Set(existingSources.map((s) => s.label));
+    if (!used.has(base)) return base;
+    let counter = 2;
+    while (used.has(`${base} (${counter})`)) {
+      counter += 1;
+    }
+    return `${base} (${counter})`;
+  }
+
+  function mergeSourceIntoLibrary(
+    incomingTracks: Track[],
+    incomingEntry: LoadedSourceEntry,
+    append: boolean,
+  ): Track[] {
+    const existingForUniqueCheck = append
+      ? loadedSourcesRef.current.filter((s) => s.id !== incomingEntry.id)
+      : [];
+    const resolvedLabel = incomingEntry.isFileOnly
+      ? incomingEntry.label
+      : makeUniqueLibraryLabel(incomingEntry.label, existingForUniqueCheck);
+    const normalizedEntry: LoadedSourceEntry = {
+      ...incomingEntry,
+      label: resolvedLabel,
+    };
+
+    const prepareTrackFolderPath = (
+      folderPath: string | undefined,
+      isFileOnly: boolean | undefined,
+      libLabel: string,
+    ): string => {
+      if (isFileOnly) return folderPath ?? "";
+      return prefixFolderPath(folderPath, libLabel);
+    };
+
+    if (!append) {
+      const prepared = incomingTracks.map((t) => ({
+        ...t,
+        folderPath: prepareTrackFolderPath(
+          t.folderPath,
+          normalizedEntry.isFileOnly,
+          normalizedEntry.label,
+        ),
+      }));
+      const nextSources = [normalizedEntry];
+      loadedSourcesRef.current = nextSources;
+      tracksRef.current = prepared;
+      setLoadedSources(nextSources);
+      setTracks(prepared);
+      return prepared;
+    }
+
+    const preservedExisting = tracksRef.current.filter(
+      (t) =>
+        t.localSessionId !== normalizedEntry.id &&
+        t.trackSourceId !== normalizedEntry.id,
+    );
+
+    const usedIds = new Set(preservedExisting.map((t) => t.providerFileId));
+    const preparedIncoming = incomingTracks.map((t) => {
+      const remoteFileId = t.remoteFileId ?? t.providerFileId;
+      let providerFileId = t.providerFileId;
+      if (usedIds.has(providerFileId)) {
+        providerFileId = `${normalizedEntry.id}::${remoteFileId}`;
+      }
+      usedIds.add(providerFileId);
+      return {
+        ...t,
+        providerFileId,
+        remoteFileId,
+        folderPath: prepareTrackFolderPath(
+          t.folderPath,
+          normalizedEntry.isFileOnly,
+          normalizedEntry.label,
+        ),
+      };
+    });
+
+    const nextSources = [...existingForUniqueCheck, normalizedEntry];
+    const nextTracks = [...preservedExisting, ...preparedIncoming];
+    loadedSourcesRef.current = nextSources;
+    tracksRef.current = nextTracks;
+    setLoadedSources(nextSources);
+    setTracks(nextTracks);
+    return nextTracks;
+  }
+
+  function syncSavedTrackOrder(
+    loadedTracks: Track[],
+    connectedKey: string,
+  ): void {
+    const savedOrder = trackOrders[connectedKey] ?? [];
+    const serverOrder = loadedTracks.map((track) => track.providerFileId);
+    const validSavedOrder = savedOrder.filter((id) => serverOrder.includes(id));
+    const missingTracks = serverOrder.filter(
+      (id) => !validSavedOrder.includes(id),
+    );
+    saveTrackOrder([...validSavedOrder, ...missingTracks], connectedKey);
+  }
+
+  function activateLocalSession(
+    session: LocalLibrarySession,
+    append = false,
+  ): void {
+    const taggedTracks: Track[] = session.tracks.map((t) => ({
+      ...t,
+      remoteFileId: t.providerFileId,
+      localSessionId: session.id,
+    }));
+    const entry: LoadedSourceEntry = {
+      id: session.id,
+      kind: "local",
+      label: session.label,
+      key: session.id,
+      trackCount: taggedTracks.length,
+      isFileOnly: Boolean(session.isFileOnly),
+    };
+
+    if (!append) {
+      clearLocalObjectUrls();
+      localSessionsRef.current.clear();
+      localSessionsRef.current.set(session.id, session);
+      setLocalSession(session);
+      setSourceId(session.id);
+      setCurrent(null);
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setDuration(0);
+      setSourceKey(session.id);
+      setSelectedView("all");
+      setSelectedSubfolder("");
+      setAuthRequired(false);
+      setLocalPermissionPrompt(null);
+      setError(null);
+      setLocalNotice(
+        session.persisted
+          ? null
+          : "Folder loaded for this session (browser storage quota exceeded for offline caching).",
+      );
+      localStorage.setItem(ACTIVE_SOURCE_KEY, session.id);
+      const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
+      syncSavedTrackOrder(nextTracks, session.id);
+    } else {
+      localSessionsRef.current.set(session.id, session);
+      if (!localSession) setLocalSession(session);
+      if (!sourceId) setSourceId(session.id);
+      if (!sourceKey) setSourceKey(session.id);
+      setAuthRequired(false);
+      setLocalPermissionPrompt(null);
+      setError(null);
+      setAddSourceError(null);
+      setLocalNotice(
+        session.persisted
+          ? `Added ${taggedTracks.length} songs from "${session.label}".`
+          : `Added ${taggedTracks.length} songs from "${session.label}" for this session.`,
+      );
+      const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, true);
+      syncSavedTrackOrder(nextTracks, sourceKey || session.id);
+    }
+    void refreshSavedLocalLibraries();
+  }
+
+  async function handlePickLocalFolder(append = false): Promise<void> {
+    setError(null);
+    setAddSourceError(null);
+    localPickAppendRef.current = append;
+    if (supportsDirectoryPicker()) {
+      setIsLoadingLocal(true);
+      try {
+        const session = await openLocalDirectoryPicker();
+        activateLocalSession(session, append);
+        return;
+      } catch (err: unknown) {
+        const domErr = err as { name?: string; message?: string };
+        if (domErr?.name === "AbortError") {
+          return;
+        }
+        // If directory picker fails on a device/webview, fall back to input[webkitdirectory]
+        if (
+          domErr?.name === "SecurityError" ||
+          domErr?.name === "NotAllowedError"
+        ) {
+          folderInputRef.current?.click();
+          return;
+        }
+        const msg = domErr?.message ?? "Failed to open local folder.";
+        if (append) setAddSourceError(msg);
+        else setError(msg);
+        return;
+      } finally {
+        setIsLoadingLocal(false);
+      }
+    }
+    folderInputRef.current?.click();
+  }
+
+  async function handleLocalFilesSelected(
+    event: React.ChangeEvent<HTMLInputElement>,
+  ): Promise<void> {
+    const fileList = event.target.files;
+    if (!fileList || fileList.length === 0) return;
+    const append = localPickAppendRef.current;
+    localPickAppendRef.current = false;
+    setError(null);
+    setAddSourceError(null);
+    setIsLoadingLocal(true);
+    try {
+      const session = await openLocalFileList(fileList);
+      activateLocalSession(session, append);
+    } catch (err: unknown) {
+      const msg =
+        (err as Error).message || "Failed to load selected audio files.";
+      if (append) setAddSourceError(msg);
+      else setError(msg);
+    } finally {
+      setIsLoadingLocal(false);
+      event.target.value = "";
+    }
+  }
+
+  async function handleReopenSavedLocal(
+    id: string,
+    requestPermission = true,
+    append = false,
+  ): Promise<void> {
+    setError(null);
+    setAddSourceError(null);
+    setIsLoadingLocal(true);
+    try {
+      const session = await restoreSavedLocalLibrary(id, requestPermission);
+      activateLocalSession(session, append);
+    } catch (err: unknown) {
+      if (err instanceof LocalPermissionError) {
+        setLocalPermissionPrompt({ id: err.libraryId, label: err.label });
+        if (append) {
+          setAddSourceError(
+            `Permission needed to open "${err.label}". Try "Add local folder" above.`,
+          );
+        }
+      } else {
+        const msg =
+          (err as Error).message || "Could not reopen saved local folder.";
+        if (append) setAddSourceError(msg);
+        else setError(msg);
+      }
+    } finally {
+      setIsLoadingLocal(false);
+    }
+  }
+
+  async function handleRemoveSavedLocal(id: string): Promise<void> {
+    try {
+      await removeSavedLocalLibrary(id);
+      if (localPermissionPrompt?.id === id) {
+        setLocalPermissionPrompt(null);
+      }
+      if (localStorage.getItem(ACTIVE_SOURCE_KEY) === id) {
+        localStorage.removeItem(ACTIVE_SOURCE_KEY);
+      }
+      await refreshSavedLocalLibraries();
+    } catch (err: unknown) {
+      setError(
+        (err as Error).message || "Failed to remove saved local folder.",
+      );
+    }
+  }
+
+  function handleRemoveLoadedSource(entryId: string): void {
+    if (loadedSourcesRef.current.length <= 1) {
+      disconnectLibrary();
+      return;
+    }
+    const nextSources = loadedSourcesRef.current.filter(
+      (s) => s.id !== entryId,
+    );
+    const nextTracks = tracksRef.current.filter(
+      (t) => t.localSessionId !== entryId && t.trackSourceId !== entryId,
+    );
+    localSessionsRef.current.delete(entryId);
+    if (
+      current &&
+      (current.localSessionId === entryId || current.trackSourceId === entryId)
+    ) {
+      playbackAttemptRef.current += 1;
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.removeAttribute("src");
+        audioRef.current.load();
+      }
+      setCurrent(null);
+      setCurrentMetadata(null);
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setDuration(0);
+    }
+    const remainingLocal =
+      Array.from(localSessionsRef.current.values())[0] ?? null;
+    setLocalSession(remainingLocal);
+    if (sourceId === entryId) {
+      const nextPrimary = nextSources[0];
+      setSourceId(nextPrimary ? nextPrimary.id : null);
+      if (nextPrimary) {
+        setSourceKey(nextPrimary.key);
+        localStorage.setItem(ACTIVE_SOURCE_KEY, nextPrimary.key);
+      }
+    }
+    loadedSourcesRef.current = nextSources;
+    tracksRef.current = nextTracks;
+    setLoadedSources(nextSources);
+    setTracks(nextTracks);
+    syncSavedTrackOrder(nextTracks, sourceKey);
+  }
+
+  function handleRemoveRecentConnection(url: string): void {
+    const nextHistory = connectionHistory.filter(
+      (connection) => connection.url !== url,
+    );
+    setConnectionHistory(nextHistory);
+    localStorage.setItem(CONNECTION_HISTORY_KEY, JSON.stringify(nextHistory));
+  }
+
+  function handleClearRecentConnections(): void {
+    setConnectionHistory([]);
+    localStorage.removeItem(CONNECTION_HISTORY_KEY);
+  }
+
+  function disconnectLibrary(): void {
+    playbackAttemptRef.current += 1;
+    fallbackAttemptedForRef.current = null;
+    fallbackPromiseRef.current = null;
+    pausedPositionRef.current = 0;
+    pendingSeekRef.current = null;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute("src");
+      audioRef.current.load();
+    }
+    if ("mediaSession" in navigator) {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = "none";
+    }
+    clearLocalObjectUrls();
+    localSessionsRef.current.clear();
+    loadedSourcesRef.current = [];
+    tracksRef.current = [];
+    localStorage.removeItem(ACTIVE_SOURCE_KEY);
+    localStorage.removeItem(REFRESH_TOKEN_KEY);
+    localStorage.removeItem(USER_PROFILE_KEY);
+    setLocalSession(null);
+    setLoadedSources([]);
+    setSourceId(null);
+    setSourceKey("");
+    setTracks([]);
+    setCurrent(null);
+    setCurrentMetadata(null);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setIsPlayerMaximized(false);
+    setIsPlayerMinimized(false);
+    setShowMobileQueue(false);
+    setShowAddSourceModal(false);
+    setMobileSidebarOpen(false);
+    setUserProfile(null);
+    setLocalNotice(null);
+    setSelectedView("all");
+    setSelectedSubfolder("");
+    setShowFolderBar(false);
+    navigate("/login");
+  }
+
+  async function addSource(payload: AddSourcePayload): Promise<boolean> {
+    const append = Boolean(payload.append);
+    setError(null);
+    if (append) setAddSourceError(null);
+    try {
+      const res = await fetch(`${API_BASE}/sources`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: payload.url,
+          shareUrl: payload.shareUrl,
+          folderId: payload.folderId,
+          refreshToken: payload.refreshToken,
+        }),
+      });
+      const data = (await res.json()) as {
+        sourceId?: string;
+        isFileSource?: boolean;
+        error?: string;
+        code?: string;
+        folderId?: string;
+      };
+      if (!res.ok) {
+        const authError = Object.assign(
+          new Error(data.error ?? "Unknown error"),
+          {
+            code: data.code,
+            folderId: data.folderId,
+          },
+        );
+        throw authError;
+      }
+      const nextSourceId = data.sourceId ?? "";
+      const tracksRes = await fetch(
+        `${API_BASE}/sources/${nextSourceId}/tracks`,
+      );
+      const tracksData = (await tracksRes.json()) as {
+        tracks?: Track[];
+        error?: string;
+      };
+      if (!tracksRes.ok)
+        throw new Error(tracksData.error ?? "Failed to load tracks");
+      const rawTracks = tracksData.tracks ?? [];
+      const connectedSourceKey = payload.url ?? payload.shareUrl ?? "";
+      const label = deriveSourceLabel(connectedSourceKey);
+      const taggedTracks: Track[] = rawTracks.map((t) => ({
+        ...t,
+        remoteFileId: t.providerFileId,
+        trackSourceId: nextSourceId,
+      }));
+      const entry: LoadedSourceEntry = {
+        id: nextSourceId,
+        kind: "remote",
+        label,
+        key: connectedSourceKey || nextSourceId,
+        trackCount: taggedTracks.length,
+        isFileOnly: Boolean(data.isFileSource),
+      };
+
+      if (!append) {
+        clearLocalObjectUrls();
+        localSessionsRef.current.clear();
+        setLocalSession(null);
+        setCurrent(null);
+        setIsPlaying(false);
+        setCurrentTime(0);
+        setDuration(0);
+        setLocalNotice(null);
+        setSourceId(nextSourceId || null);
+        setSourceKey(connectedSourceKey);
+        localStorage.setItem(ACTIVE_SOURCE_KEY, connectedSourceKey);
+        setSelectedView("all");
+        setSelectedSubfolder("");
+        const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
+        syncSavedTrackOrder(nextTracks, connectedSourceKey);
+      } else {
+        if (!sourceId) setSourceId(nextSourceId || null);
+        if (!sourceKey) {
+          setSourceKey(connectedSourceKey);
+          localStorage.setItem(ACTIVE_SOURCE_KEY, connectedSourceKey);
+        }
+        setLocalNotice(`Added ${taggedTracks.length} songs from "${label}".`);
+        const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, true);
+        syncSavedTrackOrder(nextTracks, sourceKey || connectedSourceKey);
+      }
+
+      rememberConnection(payload.url ?? payload.shareUrl);
+      if (payload.refreshToken) {
+        localStorage.setItem(REFRESH_TOKEN_KEY, payload.refreshToken);
+      }
+      setSourceAuthenticated(Boolean(payload.refreshToken));
+      setAuthRequired(false);
+      return true;
+    } catch (err: unknown) {
+      const error = err as Error & { code?: string; folderId?: string };
+      if (error.code === "NEEDS_AUTH") {
+        const link = payload.url ?? payload.shareUrl ?? "";
+        setPendingAuthLink(link);
+        setAuthFolderId(error.folderId ?? link);
+        setAuthRequired(true);
+        return false;
+      }
+      const message = !navigator.onLine
+        ? "You are offline. Open a local folder to listen without internet."
+        : error.message;
+      if (append) setAddSourceError(message);
+      else setError(message);
+      return false;
+    }
+  }
+
+  async function addMultipleSourceInputs(
+    rawInput: string,
+    append: boolean,
+  ): Promise<boolean> {
+    const items = rawInput
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (items.length === 0) {
+      setAddSourceError("Enter at least one local folder path or cloud link.");
+      return false;
+    }
+    setIsAddingSource(true);
+    setAddSourceError(null);
+    let allOk = true;
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const ok = await addSource({
+          url: item,
+          shareUrl: item,
+          append: append || i > 0,
+        });
+        if (!ok) {
+          allOk = false;
+          break;
+        }
+      }
+    } finally {
+      setIsAddingSource(false);
+    }
+    return allOk;
+  }
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const authState = params.get("google_auth");
+    if (!authState) return;
+    window.history.replaceState({}, document.title, window.location.pathname);
+    if (authState === "cancelled") {
+      setError("Google sign-in was cancelled.");
+      return;
+    }
+    if (authState === "error") {
+      setError(params.get("message") ?? "Google sign-in failed.");
+      return;
+    }
+
+    const link = sessionStorage.getItem(PENDING_AUTH_LINK_KEY);
+    if (!link) {
+      setError(
+        "The Google sign-in link expired. Please connect your folder again.",
+      );
+      return;
+    }
+    fetch(
+      `${API_BASE}/auth/google/session?state=${encodeURIComponent(authState)}`,
+    )
+      .then(async (res) => {
+        const data = (await res.json()) as {
+          refreshToken?: string;
+          name?: string;
+          email?: string;
+          picture?: string;
+          error?: string;
+        };
+        if (!res.ok) throw new Error(data.error ?? "Session error");
+        return data;
+      })
+      .then(({ refreshToken, name, email, picture }) => {
+        sessionStorage.removeItem(PENDING_AUTH_LINK_KEY);
+        if (refreshToken) {
+          localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+        }
+        if (name) {
+          const profile = { name, email, picture };
+          localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(profile));
+          setUserProfile(profile);
+        }
+        void addSource({
+          url: link,
+          shareUrl: link,
+          folderId: link,
+          refreshToken,
+        });
+      })
+      .catch((err: Error) => setError(err.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function fetchFullTrackBuffer(
+    track: Track,
+  ): Promise<ArrayBuffer | null> {
+    const url = streamUrl(track);
+    const maxBytes = 150 * 1024 * 1024;
+    const chunks: Uint8Array[] = [];
+    let offset = 0;
+    let totalSize: number | null = track.size > 0 ? track.size : null;
+
+    while (offset < maxBytes) {
+      const res = await fetch(url, {
+        headers: { Range: `bytes=${offset}-${offset + 1024 * 1024 - 1}` },
+      });
+      if (!res.ok) return null;
+      const chunk = new Uint8Array(await res.arrayBuffer());
+      if (chunk.byteLength === 0) break;
+      chunks.push(chunk);
+
+      const contentRange = res.headers.get("content-range");
+      const rangeMatch = contentRange
+        ? /^bytes\s+\d+-(\d+)\/(\d+|\*)$/i.exec(contentRange.trim())
+        : null;
+      if (rangeMatch && rangeMatch[2] !== "*") {
+        totalSize = Number(rangeMatch[2]);
+      }
+
+      offset += chunk.byteLength;
+      if (res.status === 200) break;
+      if (totalSize !== null && offset >= totalSize) break;
+    }
+
+    const totalLen = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+    if (totalLen === 0) return null;
+    const merged = new Uint8Array(totalLen);
+    let cursor = 0;
+    for (const c of chunks) {
+      merged.set(c, cursor);
+      cursor += c.byteLength;
+    }
+    return merged.buffer;
+  }
+
+  async function tryAudioFallback(track: Track): Promise<boolean> {
+    if (!audioRef.current) return false;
+    if (fallbackPromiseRef.current?.fileId === track.providerFileId) {
+      return fallbackPromiseRef.current.promise;
+    }
+    if (fallbackAttemptedForRef.current === track.providerFileId) return false;
+    fallbackAttemptedForRef.current = track.providerFileId;
+    const attempt = playbackAttemptRef.current;
+
+    const runFallback = async (): Promise<boolean> => {
+      try {
+        let buffer: ArrayBuffer;
+        const trackLocal = getTrackLocalSession(track);
+        const remoteId = getTrackRemoteFileId(track);
+        const trackSid = getTrackSourceId(track);
+        if (trackLocal) {
+          const file = await trackLocal.getFile(remoteId);
+          if (!file || attempt !== playbackAttemptRef.current) return false;
+          buffer = await file.arrayBuffer();
+        } else if (trackSid) {
+          const fullBuffer = await fetchFullTrackBuffer(track);
+          if (!fullBuffer || attempt !== playbackAttemptRef.current)
+            return false;
+          buffer = fullBuffer;
+        } else {
+          return false;
+        }
+
+        if (attempt !== playbackAttemptRef.current) return false;
+        const wavBlob = await convertAudioBufferToPlayableWav(buffer, {
+          fileName: track.name,
+          cacheKey: track.providerFileId,
+          onStatus: (msg) => {
+            if (attempt === playbackAttemptRef.current) {
+              setDecodingStatus(msg);
+            }
+          },
+        });
+        if (attempt === playbackAttemptRef.current) {
+          setDecodingStatus(null);
+        }
+        if (
+          !wavBlob ||
+          attempt !== playbackAttemptRef.current ||
+          !audioRef.current
+        ) {
+          return false;
+        }
+
+        const prevUrl = activeAudioUrlRef.current;
+        const nextUrl = URL.createObjectURL(wavBlob);
+        activeAudioUrlRef.current = nextUrl;
+        audioRef.current.src = nextUrl;
+        audioRef.current.load();
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        await audioRef.current.play();
+        setError(null);
+        setIsPlaying(true);
+        return true;
+      } catch {
+        if (attempt === playbackAttemptRef.current) {
+          setDecodingStatus(null);
+        }
+        return false;
+      } finally {
+        if (fallbackPromiseRef.current?.fileId === track.providerFileId) {
+          fallbackPromiseRef.current = null;
+        }
+      }
+    };
+
+    const promise = runFallback();
+    fallbackPromiseRef.current = { fileId: track.providerFileId, promise };
+    return promise;
+  }
+
+  async function playTrack(track: Track): Promise<void> {
+    setError(null);
+    setDecodingStatus(null);
+    setCurrent(track);
+    setShowMobileQueue(false);
+    if (!audioRef.current) return;
+
+    const attempt = ++playbackAttemptRef.current;
+    fallbackAttemptedForRef.current = null;
+    fallbackPromiseRef.current = null;
+    const trackLocal = getTrackLocalSession(track);
+    const remoteFileId = getTrackRemoteFileId(track);
+
+    if (trackLocal) {
+      try {
+        const file = await trackLocal.getFile(remoteFileId);
+        if (attempt !== playbackAttemptRef.current) return;
+        if (!file) {
+          setError(`Could not read "${track.name}" from the local folder.`);
+          setIsPlaying(false);
+          return;
+        }
+        const mime = resolveAudioMimeType(
+          file.name,
+          file.type || track.mimeType,
+        );
+        const canPlay = audioRef.current.canPlayType(mime);
+        if (!canPlay) {
+          const ok = await tryAudioFallback(track);
+          if (ok) return;
+        }
+        const playableBlob =
+          file.type === mime ? file : file.slice(0, file.size, mime);
+        const prevUrl = activeAudioUrlRef.current;
+        const nextUrl = URL.createObjectURL(playableBlob);
+        activeAudioUrlRef.current = nextUrl;
+        audioRef.current.src = nextUrl;
+        audioRef.current.load();
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        audioRef.current.play().catch((err: unknown) => {
+          if ((err as { name?: string })?.name === "AbortError") return;
+          void tryAudioFallback(track).then((ok) => {
+            if (!ok && attempt === playbackAttemptRef.current) {
+              setIsPlaying(false);
+              setError(`Your browser could not decode "${track.name}".`);
+            }
+          });
+        });
+        setIsPlaying(true);
+      } catch {
+        setError(`Failed to open local audio file "${track.name}".`);
+        setIsPlaying(false);
+      }
+      return;
+    }
+
+    const prevUrl = activeAudioUrlRef.current;
+    activeAudioUrlRef.current = null;
+    const url = streamUrl(track);
+    audioRef.current.src = url;
+    audioRef.current.load();
+    if (prevUrl) URL.revokeObjectURL(prevUrl);
+    audioRef.current.play().catch((err: unknown) => {
+      if ((err as { name?: string })?.name === "AbortError") return;
+      void tryAudioFallback(track).then((ok) => {
+        if (!ok && attempt === playbackAttemptRef.current) {
+          setIsPlaying(false);
+        }
+      });
+    });
+    setIsPlaying(true);
+  }
+
+  function streamUrl(track: Track): string {
+    const trackSid = getTrackSourceId(track);
+    const remoteFileId = getTrackRemoteFileId(track);
+    return `${API_BASE}/sources/${trackSid}/stream/${encodeURIComponent(remoteFileId)}`;
+  }
+
+  function pausePlayback(): void {
+    const audio = audioRef.current;
+    if (!audio) return;
+    pausedPositionRef.current = audio.currentTime || currentTime;
+    audio.pause();
+    const isTrackLocal = Boolean(current && getTrackLocalSession(current));
+    if (!isTrackLocal && !activeAudioUrlRef.current) {
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    setIsPlaying(false);
+  }
+
+  const isLocalMode = Boolean(
+    localSession || (sourceKey && !/^https?:\/\//i.test(sourceKey)),
+  );
+
+  const currentArtSrc = currentMetadata?.artUrl
+    ? currentMetadata.artUrl
+    : currentMetadata?.hasArt &&
+        current &&
+        !getTrackLocalSession(current) &&
+        getTrackSourceId(current)
+      ? `${API_BASE}/sources/${getTrackSourceId(current)}/art/${encodeURIComponent(getTrackRemoteFileId(current))}`
+      : null;
+
+  // Lock screen / notification controls — this is what makes it feel like a
+  // real music app instead of a webpage playing sound.
+  useEffect(() => {
+    if (!("mediaSession" in navigator) || !current) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: currentMetadata?.title || trackTitleWithoutExt(current.name),
+      artist:
+        currentMetadata?.artist ||
+        (isLocalMode ? "Local library" : "From your library"),
+      album: currentMetadata?.album || "",
+      artwork: currentArtSrc ? [{ src: currentArtSrc }] : undefined,
+    });
+    navigator.mediaSession.setActionHandler("play", togglePlayback);
+    navigator.mediaSession.setActionHandler("pause", pausePlayback);
+    navigator.mediaSession.setActionHandler("nexttrack", () => playNext());
+    navigator.mediaSession.setActionHandler("previoustrack", () => playPrev());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current, currentMetadata, currentArtSrc, isLocalMode, tracks]);
+
+  function playNext(): void {
+    const queue = visibleTracks.length > 0 ? visibleTracks : tracks;
+    if (!queue.length) return;
+    if (repeatMode === "one" && current) {
+      audioRef.current!.currentTime = 0;
+      void audioRef.current!.play();
+      return;
+    }
+    const idx = queue.findIndex(
+      (t) => t.providerFileId === current?.providerFileId,
+    );
+    if (shuffle && queue.length > 1) {
+      const choices = queue.filter(
+        (track) => track.providerFileId !== current?.providerFileId,
+      );
+      void playTrack(choices[Math.floor(Math.random() * choices.length)]);
+    } else if (idx >= 0 && idx < queue.length - 1) {
+      void playTrack(queue[idx + 1]);
+    } else if (repeatMode === "all") {
+      void playTrack(queue[0]);
+    } else {
+      setIsPlaying(false);
+    }
+  }
+
+  function playPrev(): void {
+    const queue = visibleTracks.length > 0 ? visibleTracks : tracks;
+    const idx = queue.findIndex(
+      (t) => t.providerFileId === current?.providerFileId,
+    );
+    if (idx > 0) void playTrack(queue[idx - 1]);
+  }
+
+  function togglePlayback(): void {
+    if (!audioRef.current) return;
+    if (audioRef.current.paused) {
+      if (!current) return;
+      if (
+        (current && getTrackLocalSession(current)) ||
+        activeAudioUrlRef.current
+      ) {
+        if (audioRef.current.src && activeAudioUrlRef.current) {
+          audioRef.current.play().catch(() => setIsPlaying(false));
+        } else {
+          void playTrack(current);
+        }
+        return;
+      }
+      pendingSeekRef.current = pausedPositionRef.current;
+      audioRef.current.src = streamUrl(current);
+      audioRef.current.load();
+      audioRef.current.play().catch(() => setIsPlaying(false));
+    } else {
+      pausePlayback();
+    }
+  }
+
+  function cleanMetaText(value: unknown): string | undefined {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    if (!trimmed || /^nan$/i.test(trimmed)) return undefined;
+    return trimmed;
+  }
+
+  function cleanMetaYear(value: unknown): number | undefined {
+    if (typeof value === "number") {
+      return Number.isFinite(value) && value > 0 && value <= 9999
+        ? Math.trunc(value)
+        : undefined;
+    }
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed || /^nan$/i.test(trimmed)) return undefined;
+      const fourDigit = trimmed.match(/\b(1\d{3}|2\d{3})\b/);
+      if (fourDigit) return Number(fourDigit[1]);
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= 9999) {
+        return Math.trunc(parsed);
+      }
+    }
+    return undefined;
+  }
+
+  function sanitizeMetadata(raw: Metadata | null | undefined): Metadata | null {
+    if (!raw) return null;
+    const genre = Array.isArray(raw.genre)
+      ? Array.from(
+          new Set(
+            raw.genre
+              .map((item) => cleanMetaText(item))
+              .filter((item): item is string => Boolean(item)),
+          ),
+        )
+      : undefined;
+    return {
+      title: cleanMetaText(raw.title),
+      artist: cleanMetaText(raw.artist),
+      album: cleanMetaText(raw.album),
+      genre: genre && genre.length > 0 ? genre : undefined,
+      year: cleanMetaYear(raw.year),
+      codec: cleanMetaText(raw.codec),
+      lossless: typeof raw.lossless === "boolean" ? raw.lossless : undefined,
+      sampleRate:
+        typeof raw.sampleRate === "number" && raw.sampleRate > 0
+          ? raw.sampleRate
+          : undefined,
+      bitsPerSample:
+        typeof raw.bitsPerSample === "number" && raw.bitsPerSample > 0
+          ? raw.bitsPerSample
+          : undefined,
+      bitrate:
+        typeof raw.bitrate === "number" && raw.bitrate > 0
+          ? raw.bitrate
+          : undefined,
+      numberOfChannels:
+        typeof raw.numberOfChannels === "number" && raw.numberOfChannels > 0
+          ? raw.numberOfChannels
+          : undefined,
+      hasArt: Boolean(raw.hasArt),
+      artUrl: raw.artUrl,
+    };
+  }
+
+  function splitSongNameAndExt(filename: string | undefined): {
+    title: string;
+    ext: string;
+  } {
+    const raw = (filename ?? "").trim();
+    if (!raw) return { title: "", ext: "" };
+    const match = raw.match(/^(.+?)\.([a-zA-Z0-9]{1,8})$/);
+    if (!match) return { title: raw, ext: "" };
+    return {
+      title: match[1].trim() || raw,
+      ext: match[2].toUpperCase(),
+    };
+  }
+
+  function trackTitleWithoutExt(filename: string | undefined): string {
+    return splitSongNameAndExt(filename).title;
+  }
+
+  function getAudioQualityBadge(
+    meta: Metadata | null,
+    track: Track | null,
+  ): {
+    tier: "hires" | "lossless" | "standard";
+    label: string;
+    detail: string;
+  } | null {
+    if (!track) return null;
+    const { ext } = splitSongNameAndExt(track.name);
+    const losslessExts = new Set([
+      "FLAC",
+      "ALAC",
+      "WAV",
+      "WAVE",
+      "AIFF",
+      "AIF",
+      "AIFC",
+      "APE",
+      "WV",
+      "DSF",
+      "DFF",
+      "TTA",
+      "TAK",
+      "SHN",
+      "OFR",
+      "OFS",
+      "MLP",
+      "THD",
+    ]);
+    const isLossless =
+      meta?.lossless === true ||
+      (meta?.lossless === undefined && losslessExts.has(ext));
+    const bits = meta?.bitsPerSample;
+    const sr = meta?.sampleRate;
+    const isHiRes =
+      isLossless &&
+      ((bits !== undefined && bits >= 24) || (sr !== undefined && sr > 48000));
+
+    const srText = sr ? `${Number((sr / 1000).toFixed(1))} kHz` : "";
+    const bitText = bits ? `${bits}-bit` : "";
+    const kbpsText =
+      !isLossless && meta?.bitrate
+        ? `${Math.round(meta.bitrate / 1000)} kbps`
+        : "";
+
+    const detailParts = [bitText, srText, kbpsText].filter(Boolean);
+    const codecLabel = meta?.codec
+      ? meta.codec.replace(/^MPEG \d Layer 3$/i, "MP3").toUpperCase()
+      : ext || "AUDIO";
+
+    if (isHiRes) {
+      return {
+        tier: "hires",
+        label: "HI-RES LOSSLESS",
+        detail: detailParts.join(" / ") || codecLabel,
+      };
+    }
+    if (isLossless) {
+      return {
+        tier: "lossless",
+        label: "LOSSLESS",
+        detail: detailParts.join(" / ") || codecLabel,
+      };
+    }
+    return {
+      tier: "standard",
+      label: codecLabel,
+      detail: detailParts.join(" / "),
+    };
+  }
+
+  function formatTime(value: number): string {
+    if (!Number.isFinite(value) || value < 0) return "0:00";
+    return `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, "0")}`;
+  }
+
+  function formatFileSize(bytes?: number): string {
+    const size = typeof bytes === "number" ? bytes : Number(bytes);
+    if (!Number.isFinite(size) || size <= 0) return "";
+    if (size < 1024) return `${Math.round(size)} B`;
+    if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+    if (size < 1024 * 1024 * 1024)
+      return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  /**
+   * Derive auto-libraries from track folderPaths.
+   * Each unique top-level folder name becomes one auto-library.
+   * Tracks at the root level (empty folderPath) become the "Misc" library,
+   * represented internally by the key "__misc__".
+   */
+  const autoLibraries = useMemo<string[]>(() => {
+    if (!tracks.length) return [];
+    const seen = new Set<string>();
+    for (const track of tracks) {
+      const key = track.folderPath
+        ? track.folderPath.split("/")[0]
+        : "__misc__";
+      seen.add(key);
+    }
+    // Sort: folders first (alphabetically), Misc last
+    return Array.from(seen).sort((a, b) => {
+      if (a === "__misc__") return 1;
+      if (b === "__misc__") return -1;
+      return a.localeCompare(b);
+    });
+  }, [tracks]);
+
+  /** Auto-libraries visible in sidebar, respecting custom order and reorder mode. */
+  const visibleAutoLibs = useMemo(() => {
+    const available = autoLibraries.filter((k) => !removedAutoLibs.includes(k));
+    if (reorderMode) {
+      return pendingAutoOrder.filter((k) => available.includes(k));
+    }
+    const ordered = autoLibsOrder.filter((k) => available.includes(k));
+    const unordered = available.filter((k) => !autoLibsOrder.includes(k));
+    return [...ordered, ...unordered];
+  }, [
+    autoLibraries,
+    removedAutoLibs,
+    autoLibsOrder,
+    reorderMode,
+    pendingAutoOrder,
+  ]);
+
+  const folderBasePrefix = useMemo<string | null>(() => {
+    if (selectedView === "all") return "";
+    if (selectedView.startsWith("auto:")) {
+      const libKey = selectedView.slice(5);
+      return libKey === "__misc__" ? null : libKey;
+    }
+    return null;
+  }, [selectedView]);
+
+  const activeFolderPrefix =
+    folderBasePrefix === null ? null : selectedSubfolder || folderBasePrefix;
+
+  const childFolders = useMemo<
+    Array<{ name: string; fullPath: string; count: number }>
+  >(() => {
+    if (activeFolderPrefix === null) return [];
+    const counts = new Map<string, number>();
+    for (const track of tracks) {
+      if (!track.folderPath) continue;
+      let remainder = "";
+      if (activeFolderPrefix === "") {
+        remainder = track.folderPath;
+      } else if (track.folderPath.startsWith(`${activeFolderPrefix}/`)) {
+        remainder = track.folderPath.slice(activeFolderPrefix.length + 1);
+      } else {
+        continue;
+      }
+      if (!remainder) continue;
+      const childName = remainder.split("/")[0];
+      counts.set(childName, (counts.get(childName) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort(([a], [b]) =>
+        a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
+      )
+      .map(([name, count]) => ({
+        name,
+        fullPath: activeFolderPrefix ? `${activeFolderPrefix}/${name}` : name,
+        count,
+      }));
+  }, [tracks, activeFolderPrefix]);
+
+  useEffect(() => {
+    if (!query.trim()) {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const trackIdSet = useMemo(
+    () => new Set(tracks.map((t) => t.providerFileId)),
+    [tracks],
+  );
+
+  const likedInLibraryCount = useMemo(
+    () => likedTrackIds.filter((id) => trackIdSet.has(id)).length,
+    [likedTrackIds, trackIdSet],
+  );
+
+  const visibleTracks = useMemo<Track[]>(() => {
+    const normalizedQuery = debouncedQuery.trim().toLowerCase();
+    let sourceTracks = tracks;
+    if (selectedView === "liked")
+      sourceTracks = tracks.filter((track) =>
+        likedTrackIds.includes(track.providerFileId),
+      );
+    else if (selectedView.startsWith("auto:")) {
+      const libKey = selectedView.slice(5);
+      if (libKey === "__misc__") {
+        sourceTracks = tracks.filter((track) => !track.folderPath);
+      } else {
+        const folderFilter = selectedSubfolder || libKey;
+        sourceTracks = tracks.filter(
+          (track) =>
+            track.folderPath === folderFilter ||
+            track.folderPath?.startsWith(`${folderFilter}/`),
+        );
+      }
+    } else if (selectedView === "all" && selectedSubfolder) {
+      sourceTracks = tracks.filter(
+        (track) =>
+          track.folderPath === selectedSubfolder ||
+          track.folderPath?.startsWith(`${selectedSubfolder}/`),
+      );
+    } else if (selectedView !== "all") {
+      const playlist = playlists.find((item) => item.id === selectedView);
+      if (playlist)
+        sourceTracks = playlist.trackIds
+          .map((id) => tracks.find((t) => t.providerFileId === id)!)
+          .filter(Boolean);
+    }
+
+    let savedOrder: string[];
+    if (
+      selectedView !== "all" &&
+      selectedView !== "liked" &&
+      !selectedView.startsWith("auto:")
+    ) {
+      const pl = playlists.find((p) => p.id === selectedView);
+      savedOrder = pl?.trackIds ?? [];
+    } else {
+      savedOrder = trackOrders[sourceKey] ?? [];
+    }
+    const orderIndex = new Map(savedOrder.map((id, index) => [id, index]));
+    const orderedTracks = [...sourceTracks].sort((a, b) => {
+      if (sortMode === "name-asc") return a.name.localeCompare(b.name);
+      if (sortMode === "name-desc") return b.name.localeCompare(a.name);
+      return (
+        (orderIndex.get(a.providerFileId) ?? Number.MAX_SAFE_INTEGER) -
+        (orderIndex.get(b.providerFileId) ?? Number.MAX_SAFE_INTEGER)
+      );
+    });
+    if (!normalizedQuery) return orderedTracks;
+    return orderedTracks.filter((track) =>
+      track.name.toLowerCase().includes(normalizedQuery),
+    );
+  }, [
+    debouncedQuery,
+    tracks,
+    selectedView,
+    selectedSubfolder,
+    likedTrackIds,
+    playlists,
+    trackOrders,
+    sourceKey,
+    sortMode,
+  ]);
+
+  useEffect(() => {
+    if (trackListContainer) {
+      trackListContainer.scrollTop = 0;
+    }
+    setListScrollTop(0);
+  }, [
+    trackListContainer,
+    selectedView,
+    selectedSubfolder,
+    debouncedQuery,
+    sortMode,
+    sourceId,
+  ]);
+
+  const baseRowHeight = listViewportWidth <= 760 ? 64 : 74;
+  const songsPerScreen = Math.max(
+    1,
+    Math.floor(listViewportHeight / baseRowHeight),
+  );
+  const fittedRowHeight =
+    listViewportHeight >= baseRowHeight
+      ? Math.floor(listViewportHeight / songsPerScreen)
+      : baseRowHeight;
+  const rowHeight =
+    visibleTracks.length >= songsPerScreen ? fittedRowHeight : baseRowHeight;
+
+  const virtualOverscan = 3;
+  const virtualStartIndex = Math.max(
+    0,
+    Math.floor(listScrollTop / rowHeight) - virtualOverscan,
+  );
+  const virtualEndIndex = Math.min(
+    visibleTracks.length,
+    Math.ceil((listScrollTop + listViewportHeight) / rowHeight) +
+      virtualOverscan,
+  );
+  const virtualTracks = visibleTracks.slice(virtualStartIndex, virtualEndIndex);
+  const totalVirtualHeight = visibleTracks.length * rowHeight;
+
+  useEffect(() => {
+    if (!trackListContainer || !current) return;
+    const idx = visibleTracks.findIndex(
+      (t) => t.providerFileId === current.providerFileId,
+    );
+    if (idx < 0) return;
+    const itemTop = idx * rowHeight;
+    const itemBottom = itemTop + rowHeight;
+    const viewTop = trackListContainer.scrollTop;
+    const viewBottom = viewTop + listViewportHeight;
+    if (itemTop < viewTop) {
+      trackListContainer.scrollTop = itemTop;
+    } else if (itemBottom > viewBottom) {
+      trackListContainer.scrollTop = itemBottom - listViewportHeight;
+    }
+  }, [
+    current?.providerFileId,
+    trackListContainer,
+    visibleTracks,
+    rowHeight,
+    listViewportHeight,
+  ]);
+
+  const currentIsLiked = current
+    ? likedTrackIds.includes(current.providerFileId)
+    : false;
+  const selectedPlaylist = playlists.find(
+    (playlist) => playlist.id === selectedView,
+  );
+
+  /** Human-readable title for the current view. */
+  const viewTitle = useMemo(() => {
+    if (selectedView === "liked") return "Liked songs";
+    if (selectedView === "all") return "All songs";
+    if (selectedView === "auto:__misc__") return "Misc";
+    if (selectedView.startsWith("auto:"))
+      return libDisplayName(selectedView.slice(5));
+    return selectedPlaylist?.name ?? "All songs";
+  }, [selectedView, selectedPlaylist, customLibNames]);
+
+  function cycleRepeat(): void {
+    setRepeatMode((mode) =>
+      mode === "none" ? "all" : mode === "all" ? "one" : "none",
+    );
+  }
+
+  function reorderTrack(draggedId: string, targetTrackId: string): void {
+    if (!draggedId || draggedId === targetTrackId) return;
+
+    const isPlaylist =
+      selectedView !== "all" &&
+      selectedView !== "liked" &&
+      !selectedView.startsWith("auto:");
+    const activeKey =
+      sourceKey || localStorage.getItem(ACTIVE_SOURCE_KEY) || "default";
+
+    if (isPlaylist) {
+      const pl = playlists.find((p) => p.id === selectedView);
+      if (!pl) return;
+      const order = [...pl.trackIds];
+      const fromIdx = order.indexOf(draggedId);
+      const toIdx = order.indexOf(targetTrackId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      order.splice(fromIdx, 1);
+      order.splice(toIdx, 0, draggedId);
+      persistPlaylists(
+        playlists.map((p) =>
+          p.id === selectedView ? { ...p, trackIds: order } : p,
+        ),
+      );
+    } else {
+      const currentOrder =
+        trackOrders[activeKey] ?? tracks.map((t) => t.providerFileId);
+      const globalOrder = [...currentOrder];
+      for (const t of tracks) {
+        if (!globalOrder.includes(t.providerFileId)) {
+          globalOrder.push(t.providerFileId);
+        }
+      }
+      const fromIndex = globalOrder.indexOf(draggedId);
+      const toIndex = globalOrder.indexOf(targetTrackId);
+      if (fromIndex < 0 || toIndex < 0) return;
+
+      globalOrder.splice(fromIndex, 1);
+      globalOrder.splice(toIndex, 0, draggedId);
+      saveTrackOrder(globalOrder, activeKey);
+    }
+    setDraggedTrackId(null);
+    setDropTargetTrackId(null);
+  }
+
+  function moveTrackInList(trackId: string, direction: "up" | "down"): void {
+    const currentList = visibleTracks;
+    const idx = currentList.findIndex((t) => t.providerFileId === trackId);
+    if (idx < 0) return;
+    const targetIdx = direction === "up" ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= currentList.length) return;
+    const targetTrackId = currentList[targetIdx].providerFileId;
+    reorderTrack(trackId, targetTrackId);
+  }
+
+  /** Enter song-list reorder mode - snapshot the current order so Cancel can revert. */
+  function enterTrackReorderMode(): void {
+    setSortMode("custom");
+    const isPlaylist =
+      selectedView !== "all" &&
+      selectedView !== "liked" &&
+      !selectedView.startsWith("auto:");
+    const activeKey =
+      sourceKey || localStorage.getItem(ACTIVE_SOURCE_KEY) || "default";
+    if (isPlaylist) {
+      const pl = playlists.find((p) => p.id === selectedView);
+      setTrackOrderSnapshot(pl?.trackIds ?? []);
+    } else {
+      setTrackOrderSnapshot(
+        trackOrders[activeKey] ?? tracks.map((t) => t.providerFileId),
+      );
+    }
+    setTrackReorderMode(true);
+  }
+
+  function saveTrackReorder(): void {
+    setTrackReorderMode(false);
+    setDraggedTrackId(null);
+    setDropTargetTrackId(null);
+  }
+
+  function cancelTrackReorder(): void {
+    if (trackOrderSnapshot.length > 0) {
+      const isPlaylist =
+        selectedView !== "all" &&
+        selectedView !== "liked" &&
+        !selectedView.startsWith("auto:");
+      const activeKey =
+        sourceKey || localStorage.getItem(ACTIVE_SOURCE_KEY) || "default";
+      if (isPlaylist) {
+        persistPlaylists(
+          playlists.map((p) =>
+            p.id === selectedView ? { ...p, trackIds: trackOrderSnapshot } : p,
+          ),
+        );
+      } else {
+        saveTrackOrder(trackOrderSnapshot, activeKey);
+      }
+    }
+    setTrackReorderMode(false);
+    setDraggedTrackId(null);
+    setDropTargetTrackId(null);
+  }
+
+  function handleSeek(event: React.ChangeEvent<HTMLInputElement>): void {
+    const nextTime = Number(event.target.value);
+    if (!Number.isFinite(nextTime) || nextTime < 0) return;
+    if (audioRef.current) audioRef.current.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  }
+
+  function handleVolume(event: React.ChangeEvent<HTMLInputElement>): void {
+    const rawVolume = Number(event.target.value);
+    if (!Number.isFinite(rawVolume)) return;
+    const nextVolume = Math.max(0, Math.min(1, rawVolume));
+    setVolume(nextVolume);
+    setIsMuted(nextVolume === 0);
+    if (audioRef.current) audioRef.current.volume = nextVolume;
+  }
+
+  function reconnect(link: string): void {
+    setLinkInput(link);
+    void addSource({ url: link, shareUrl: link });
+  }
+
+  function handleAudioError(): void {
+    if (current) {
+      void tryAudioFallback(current).then((ok) => {
+        if (ok) return;
+        setIsPlaying(false);
+        if (!sourceAuthenticated && /drive\.google\.com/.test(sourceKey)) {
+          setLinkInput(sourceKey);
+          setPendingAuthLink(sourceKey);
+          setAuthFolderId(sourceKey);
+          setAuthRequired(true);
+          setSourceId(null);
+          setTracks([]);
+          setError("Google requires sign-in before this file can be streamed.");
+        } else {
+          setError(
+            `Could not play "${current.name}". The file codec may not be supported by this browser.`,
+          );
+        }
+      });
+      return;
+    }
+    setIsPlaying(false);
+    if (!sourceAuthenticated && /drive\.google\.com/.test(sourceKey)) {
+      setLinkInput(sourceKey);
+      setPendingAuthLink(sourceKey);
+      setAuthFolderId(sourceKey);
+      setAuthRequired(true);
+      setSourceId(null);
+      setTracks([]);
+      setError("Google requires sign-in before this file can be streamed.");
+    } else {
+      setError("The audio provider could not open this track.");
+    }
+  }
+
+  async function signInWithGoogle(): Promise<void> {
+    setError(null);
+    sessionStorage.setItem(PENDING_AUTH_LINK_KEY, pendingAuthLink || linkInput);
+    const res = await fetch(
+      `${API_BASE}/auth/google/start?folderId=${encodeURIComponent(authFolderId || pendingAuthLink || linkInput)}`,
+    );
+    const data = (await res.json()) as {
+      authorizationUrl?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      setError(data.error ?? "Failed to start sign-in");
+      return;
+    }
+    window.location.assign(data.authorizationUrl ?? "");
+  }
+
+  function getGreeting() {
+    const hour = new Date().getHours();
+    if (hour < 12) return " morning";
+    if (hour < 18) return " afternoon";
+    return " evening";
+  }
+
+  if (isInitializing) {
+    return <div style={{ height: "100vh", background: "#11110f" }} />;
+  }
+
+  return (
+    <>
+      {/* Shared hidden inputs for offline folder/file picking across /login and /player */}
+      <input
+        ref={(el) => {
+          folderInputRef.current = el;
+          if (el) {
+            el.setAttribute("webkitdirectory", "");
+            el.setAttribute("directory", "");
+          }
+        }}
+        type="file"
+        multiple
+        tabIndex={-1}
+        aria-hidden="true"
+        style={{ display: "none" }}
+        onChange={(e) => void handleLocalFilesSelected(e)}
+      />
+      <input
+        ref={filesInputRef}
+        type="file"
+        multiple
+        tabIndex={-1}
+        aria-hidden="true"
+        accept="audio/*,.mp3,.wav,.wave,.flac,.ogg,.oga,.opus,.spx,.m4a,.m4b,.m4p,.m4r,.aac,.adts,.webm,.wma,.aiff,.aif,.aifc,.alac,.amr,.3gp,.3g2,.caf,.wv,.ape,.mpc,.dsf,.dff,.ac3,.eac3,.dts,.tta,.tak,.shn,.ra,.ram,.au,.snd,.voc"
+        style={{ display: "none" }}
+        onChange={(e) => void handleLocalFilesSelected(e)}
+      />
+      <Routes>
+        <Route
+          path="/login"
+          element={
+            sourceId ? (
+              <Navigate to="/player" replace />
+            ) : (
+              <main className="connect-page">
+                <div className="connect-orb orb-one" aria-hidden="true" />
+                <div className="connect-orb orb-two" aria-hidden="true" />
+                <section
+                  className="connect-card"
+                  aria-labelledby="connect-heading"
+                >
+                  <div className="connect-hero">
+                    <div className="connect-brand-row">
+                      <img
+                        src="/hymnora-favicon.svg"
+                        alt=""
+                        aria-hidden="true"
+                        className="brand-mark"
+                      />
+                      <div className="connect-brand-copy">
+                        <span className="connect-brand-name">Hymnora</span>
+                        <span className="connect-brand-tagline">
+                          Your Music. Your Universe.
+                        </span>
+                      </div>
+                    </div>
+
+                    {!isOnline && (
+                      <div
+                        className="offline-badge"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        <i className="fa-solid fa-wifi" aria-hidden="true" />{" "}
+                        Offline mode · Local folders ready
+                      </div>
+                    )}
+
+                    {!isAppInstalled &&
+                      (deferredInstallPrompt || isIosBrowser) && (
+                        <section
+                          className="pwa-install-banner"
+                          aria-label="Install Hymnora app"
+                        >
+                          <div className="pwa-install-copy">
+                            <strong>
+                              <i
+                                className="fa-solid fa-mobile-screen-button"
+                                aria-hidden="true"
+                              />{" "}
+                              Install Hymnora App
+                            </strong>
+                            <span>
+                              Install on your phone or desktop for instant
+                              offline music playback.
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="pwa-install-btn"
+                            onClick={() => void handleInstallApp()}
+                          >
+                            <i
+                              className="fa-solid fa-download"
+                              aria-hidden="true"
+                            />{" "}
+                            Install
+                          </button>
+                          {showIosInstallTip && (
+                            <p className="pwa-ios-tip" role="status">
+                              In Safari, tap{" "}
+                              <i
+                                className="fa-solid fa-arrow-up-from-bracket"
+                                aria-hidden="true"
+                              />{" "}
+                              <strong>Share</strong> then{" "}
+                              <strong>Add to Home Screen</strong>.
+                            </p>
+                          )}
+                        </section>
+                      )}
+
+                    <p className="eyebrow">
+                      YOUR MUSIC. YOUR DEVICE &amp; CLOUD.
+                    </p>
+                    <h1 id="connect-heading">
+                      Bring your library
+                      <br />
+                      <span>to life.</span>
+                    </h1>
+                    <p className="connect-copy">
+                      Open an offline local folder (including nested subfolders)
+                      on your phone or desktop, or connect a local path or cloud
+                      link.
+                    </p>
+
+                    <ul
+                      className="connect-highlights"
+                      aria-label="Supported features"
+                    >
+                      <li>
+                        <i
+                          className="fa-solid fa-hard-drive"
+                          aria-hidden="true"
+                        />{" "}
+                        100% offline local folders
+                      </li>
+                      <li>
+                        <i
+                          className="fa-solid fa-folder-tree"
+                          aria-hidden="true"
+                        />{" "}
+                        Nested subfolder browsing
+                      </li>
+                      <li>
+                        <i className="fa-solid fa-cloud" aria-hidden="true" />{" "}
+                        Cloud drive streaming
+                      </li>
+                    </ul>
+
+                    <div
+                      className="provider-row"
+                      aria-label="Supported sources"
+                    >
+                      <span>Works with</span>
+                      <strong>Local Folders</strong>
+                      <i aria-hidden="true" /> <strong>Google Drive</strong>
+                      <i aria-hidden="true" /> <strong>OneDrive</strong>
+                      <i aria-hidden="true" /> <strong>Mega</strong>
+                    </div>
+                  </div>
+
+                  <div className="connect-panel">
+                    <section
+                      className="local-connect-box"
+                      aria-labelledby="local-connect-heading"
+                      aria-busy={isLoadingLocal}
+                    >
+                      <div className="local-connect-header">
+                        <h2 id="local-connect-heading">
+                          <i
+                            className="fa-solid fa-folder-open"
+                            aria-hidden="true"
+                          />{" "}
+                          Offline local folder
+                        </h2>
+                        <span className="local-connect-tag">
+                          Mobile &amp; Desktop
+                        </span>
+                      </div>
+                      <p className="local-connect-desc">
+                        Works 100% offline. Automatically scans nested
+                        subfolders and saves your library on this device.
+                      </p>
+                      <div className="local-connect-actions">
+                        <button
+                          type="button"
+                          className="local-folder-btn"
+                          disabled={isLoadingLocal}
+                          onClick={() => void handlePickLocalFolder()}
+                        >
+                          <i
+                            aria-hidden="true"
+                            className={
+                              isLoadingLocal
+                                ? "fa-solid fa-spinner fa-spin"
+                                : "fa-solid fa-folder-tree"
+                            }
+                          />
+                          {isLoadingLocal
+                            ? "Scanning nested folders…"
+                            : "Open local folder"}
+                        </button>
+                        <button
+                          type="button"
+                          className="local-files-btn"
+                          disabled={isLoadingLocal}
+                          onClick={() => {
+                            localPickAppendRef.current = false;
+                            filesInputRef.current?.click();
+                          }}
+                        >
+                          <i
+                            className="fa-solid fa-file-audio"
+                            aria-hidden="true"
+                          />{" "}
+                          Pick audio files
+                        </button>
+                      </div>
+
+                      {localPermissionPrompt && (
+                        <div
+                          className="local-permission-banner"
+                          role="status"
+                          aria-live="polite"
+                        >
+                          <div>
+                            <strong>
+                              Reopen “{localPermissionPrompt.label}”
+                            </strong>
+                            <span>
+                              Tap once to grant offline read access to your
+                              saved folder.
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="local-folder-btn local-reopen-btn"
+                            onClick={() =>
+                              void handleReopenSavedLocal(
+                                localPermissionPrompt.id,
+                                true,
+                              )
+                            }
+                          >
+                            <i
+                              className="fa-solid fa-unlock"
+                              aria-hidden="true"
+                            />{" "}
+                            Reopen folder
+                          </button>
+                        </div>
+                      )}
+                    </section>
+
+                    <div className="connect-divider" aria-hidden="true">
+                      <span>or enter path / cloud link</span>
+                    </div>
+
+                    <form
+                      className="connect-form"
+                      noValidate
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void addSource({ url: linkInput, shareUrl: linkInput });
+                      }}
+                    >
+                      <label htmlFor="library-link">
+                        Local folder path or cloud link
+                      </label>
+                      <div className={`input-wrap${error ? " has-error" : ""}`}>
+                        <span className="input-icon" aria-hidden="true">
+                          <i className="fa-solid fa-arrow-up-right-from-square" />
+                        </span>
+                        <input
+                          id="library-link"
+                          type="text"
+                          autoComplete="url"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          aria-describedby="library-link-hint"
+                          aria-invalid={Boolean(error)}
+                          value={linkInput}
+                          onChange={(event) => setLinkInput(event.target.value)}
+                          placeholder="D:\Music, /home/user/Music, or Drive / OneDrive / Mega link"
+                        />
+                        {linkInput && (
+                          <button
+                            type="button"
+                            className="input-clear-btn"
+                            aria-label="Clear path or link"
+                            title="Clear"
+                            onClick={() => setLinkInput("")}
+                          >
+                            <i
+                              className="fa-solid fa-xmark"
+                              aria-hidden="true"
+                            />
+                          </button>
+                        )}
+                      </div>
+                      <p id="library-link-hint" className="input-hint">
+                        Paste a shared Google Drive, OneDrive, or Mega folder
+                        URL, or a local server folder path.
+                      </p>
+                      <button className="primary-button" type="submit">
+                        <span>Connect library</span>
+                        <i
+                          className="fa-solid fa-arrow-right"
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </form>
+
+                    {error && (
+                      <p
+                        className="error-message"
+                        role="alert"
+                        aria-live="polite"
+                      >
+                        <i
+                          className="fa-solid fa-circle-exclamation"
+                          aria-hidden="true"
+                        />{" "}
+                        <span>{error}</span>
+                      </p>
+                    )}
+
+                    {authRequired && (
+                      <section
+                        className="google-auth-panel"
+                        aria-live="polite"
+                        aria-label="Google sign-in required"
+                      >
+                        <div>
+                          <strong>This folder is private</strong>
+                          <span>
+                            Sign in with Google to grant Hymnora access.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="google-button"
+                          onClick={() => void signInWithGoogle()}
+                        >
+                          <span className="google-g" aria-hidden="true">
+                            G
+                          </span>{" "}
+                          Sign in with Google
+                        </button>
+                      </section>
+                    )}
+
+                    {savedLocalLibraries.length > 0 && (
+                      <section
+                        className="recent-connections"
+                        aria-labelledby="saved-offline-heading"
+                      >
+                        <div className="recent-heading">
+                          <h2 id="saved-offline-heading">
+                            Saved offline folders
+                          </h2>
+                          <small>Works without internet</small>
+                        </div>
+                        <ul className="recent-list">
+                          {savedLocalLibraries.map((lib) => (
+                            <li className="local-saved-row" key={lib.id}>
+                              <button
+                                type="button"
+                                className="recent-connection"
+                                onClick={() =>
+                                  void handleReopenSavedLocal(lib.id, true)
+                                }
+                              >
+                                <span
+                                  className="recent-icon"
+                                  aria-hidden="true"
+                                >
+                                  <i className="fa-solid fa-folder" />
+                                </span>
+                                <span className="recent-link">{lib.label}</span>
+                                <span className="local-saved-meta">
+                                  {lib.trackCount} songs
+                                </span>
+                                <span
+                                  className="recent-arrow"
+                                  aria-hidden="true"
+                                >
+                                  <i className="fa-solid fa-arrow-right" />
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="local-saved-remove"
+                                title={`Remove ${lib.label}`}
+                                aria-label={`Remove ${lib.label} from saved folders`}
+                                onClick={() =>
+                                  void handleRemoveSavedLocal(lib.id)
+                                }
+                              >
+                                <i
+                                  className="fa-solid fa-xmark"
+                                  aria-hidden="true"
+                                />
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+
+                    {connectionHistory.length > 0 && (
+                      <section
+                        className="recent-connections"
+                        aria-labelledby="recent-connections-heading"
+                      >
+                        <div className="recent-heading">
+                          <h2 id="recent-connections-heading">
+                            Recent connections
+                          </h2>
+                          <div className="recent-heading-actions">
+                            <small>Saved on this device</small>
+                            <button
+                              type="button"
+                              className="recent-clear-btn"
+                              onClick={handleClearRecentConnections}
+                              aria-label="Clear all recent connections"
+                              title="Clear all recent connections"
+                            >
+                              Clear all
+                            </button>
+                          </div>
+                        </div>
+                        <ul className="recent-list">
+                          {connectionHistory.map((connection) => (
+                            <li
+                              className="local-saved-row"
+                              key={connection.url}
+                            >
+                              <button
+                                type="button"
+                                className="recent-connection"
+                                onClick={() => reconnect(connection.url)}
+                              >
+                                <span
+                                  className="recent-icon"
+                                  aria-hidden="true"
+                                >
+                                  <i className="fa-solid fa-arrow-up-right-from-square" />
+                                </span>
+                                <span className="recent-link">
+                                  {connection.url}
+                                </span>
+                                <span
+                                  className="recent-arrow"
+                                  aria-hidden="true"
+                                >
+                                  <i className="fa-solid fa-arrow-right" />
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="local-saved-remove"
+                                title={`Remove ${connection.url}`}
+                                aria-label={`Remove ${connection.url} from recent connections`}
+                                onClick={() =>
+                                  handleRemoveRecentConnection(connection.url)
+                                }
+                              >
+                                <i
+                                  className="fa-solid fa-xmark"
+                                  aria-hidden="true"
+                                />
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+                  </div>
+                </section>
+              </main>
+            )
+          }
+        />
+        <Route
+          path="/*"
+          element={
+            !sourceId ? (
+              <Navigate to="/login" replace />
+            ) : (
+              <div
+                className={`app-shell ${isPlayerMinimized ? "player-minimized" : ""}`}
+                onTouchStart={captureTouchStart}
+                onTouchEnd={(e) => {
+                  const delta = readTouchDelta(e);
+                  if (!delta || delta.isRange) return;
+                  if (
+                    !mobileSidebarOpen &&
+                    delta.startX < 28 &&
+                    delta.dx > 55 &&
+                    Math.abs(delta.dx) > Math.abs(delta.dy) * 1.4
+                  ) {
+                    setMobileSidebarOpen(true);
+                  } else if (
+                    mobileSidebarOpen &&
+                    delta.dx < -55 &&
+                    Math.abs(delta.dx) > Math.abs(delta.dy) * 1.4
+                  ) {
+                    setMobileSidebarOpen(false);
+                  }
+                }}
+              >
+                <div className="app-body">
+                  <div
+                    className={`mobile-overlay ${mobileSidebarOpen ? "open" : ""}`}
+                    onClick={() => setMobileSidebarOpen(false)}
+                  />
+                  <aside
+                    className={`sidebar ${mobileSidebarOpen ? "mobile-open" : ""}`}
+                  >
+                    <div className="sidebar-brand">
+                      <img
+                        src="/hymnora-favicon.svg"
+                        alt="Hymnora"
+                        className="brand-mark small"
+                      />
+                      <span>Hymnora</span>
+                      <button
+                        className="sidebar-close-btn"
+                        onClick={() => setMobileSidebarOpen(false)}
+                        aria-label="Close sidebar"
+                      >
+                        <i className="fa-solid fa-xmark" />
+                      </button>
+                    </div>
+                    <nav className="main-nav" aria-label="Main navigation">
+                      <button onClick={disconnectLibrary} className="nav-item">
+                        <i className="fa-solid fa-house" /> Home
+                      </button>
+                      {/* <button className="nav-item">
+            <i className="fa-solid fa-compass" /> Browse
+          </button> */}
+                      {/* <button className="nav-item">
+                    <i className="fa-solid fa-music" /> Your library
+                  </button> */}
+                    </nav>
+                    <div className="sidebar-section">
+                      <div className="sidebar-section-header">
+                        <p className="sidebar-label">Your collection</p>
+                        {/* {tracks.length > 0 && !reorderMode && (
+              <button
+                className="reorder-toggle-btn"
+                onClick={enterReorderMode}
+                title="Reorder libraries &amp; playlists"
+                aria-label="Reorder libraries"
+              >
+                <i className="fa-solid fa-arrows-up-down" />
+              </button>
+            )} */}
+                      </div>
+
+                      <button
+                        className={`playlist-item ${selectedView === "all" ? "selected" : ""}`}
+                        onClick={() => {
+                          setSelectedView("all");
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <span className="playlist-cover cover-blue">
+                          <i className="fa-solid fa-music" />
+                        </span>
+                        <span>All songs</span>
+                        <b>{tracks.length}</b>
+                      </button>
+                      <button
+                        className={`playlist-item ${selectedView === "liked" ? "selected" : ""}`}
+                        onClick={() => {
+                          setSelectedView("liked");
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <span className="playlist-cover cover-coral">
+                          <i className="fa-solid fa-heart" />
+                        </span>
+                        <span>Liked songs</span>
+                        <b>{likedInLibraryCount}</b>
+                      </button>
+
+                      {/* ── Auto-libraries ── */}
+                      <div className="sidebar-sublabel-row">
+                        <p className="sidebar-sublabel">Libraries</p>
+                        <button
+                          type="button"
+                          className="sidebar-add-lib-btn"
+                          onClick={() => {
+                            setAddSourceError(null);
+                            setInsidePathInput("");
+                            setShowAddSourceModal(true);
+                            setMobileSidebarOpen(false);
+                          }}
+                          title="Add folder or path"
+                          aria-label="Add folder or path"
+                        >
+                          <i className="fa-solid fa-plus" aria-hidden="true" />{" "}
+                          Add
+                        </button>
+                      </div>
+                      {visibleAutoLibs.length > 0 && (
+                        <>
+                          {visibleAutoLibs.map((libKey, index) => {
+                            const displayName = libDisplayName(libKey);
+                            const viewKey = `auto:${libKey}`;
+                            const count =
+                              libKey === "__misc__"
+                                ? tracks.filter((t) => !t.folderPath).length
+                                : tracks.filter(
+                                    (t) =>
+                                      t.folderPath === libKey ||
+                                      t.folderPath?.startsWith(`${libKey}/`),
+                                  ).length;
+                            const isSelected = selectedView === viewKey;
+                            const isRenaming = renamingId === `auto:${libKey}`;
+                            const optionsOpen =
+                              openSidebarOptionsId === `auto:${libKey}`;
+                            const isDragging =
+                              sidebarDragKey === `auto:${libKey}`;
+                            return (
+                              <div
+                                key={libKey}
+                                className={`playlist-item-wrap${isSelected && !reorderMode ? " selected" : ""}${isDragging ? " is-dragging" : ""}`}
+                                draggable={reorderMode}
+                                onDragStart={
+                                  reorderMode
+                                    ? (e) => {
+                                        e.dataTransfer.setData(
+                                          "text/plain",
+                                          `auto:${libKey}`,
+                                        );
+                                        setSidebarDragKey(`auto:${libKey}`);
+                                      }
+                                    : undefined
+                                }
+                                onDragOver={
+                                  reorderMode
+                                    ? (e) => e.preventDefault()
+                                    : undefined
+                                }
+                                onDrop={
+                                  reorderMode
+                                    ? (e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        const draggedKey =
+                                          e.dataTransfer.getData(
+                                            "text/plain",
+                                          ) || sidebarDragKey;
+                                        if (draggedKey?.startsWith("auto:"))
+                                          reorderSidebarAutoLib(
+                                            draggedKey.slice(5),
+                                            libKey,
+                                          );
+                                        setSidebarDragKey(null);
+                                      }
+                                    : undefined
+                                }
+                                onDragEnd={
+                                  reorderMode
+                                    ? () => setSidebarDragKey(null)
+                                    : undefined
+                                }
+                              >
+                                {reorderMode && (
+                                  <div
+                                    className="sidebar-reorder-controls"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <span
+                                      className="sidebar-grip"
+                                      title="Drag to reorder"
+                                    >
+                                      <i className="fa-solid fa-grip-vertical" />
+                                    </span>
+                                    <div className="sidebar-move-buttons">
+                                      <button
+                                        type="button"
+                                        className="track-move-btn"
+                                        disabled={index === 0}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          moveSidebarAutoLib(libKey, "up");
+                                        }}
+                                        title="Move up"
+                                        aria-label="Move up"
+                                      >
+                                        <i className="fa-solid fa-chevron-up" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="track-move-btn"
+                                        disabled={
+                                          index === visibleAutoLibs.length - 1
+                                        }
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          moveSidebarAutoLib(libKey, "down");
+                                        }}
+                                        title="Move down"
+                                        aria-label="Move down"
+                                      >
+                                        <i className="fa-solid fa-chevron-down" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {isRenaming ? (
+                                  <div className="sidebar-rename-row">
+                                    <span
+                                      className={`playlist-cover ${libKey === "__misc__" ? "cover-misc" : "cover-teal"}`}
+                                    >
+                                      <i
+                                        className={
+                                          libKey === "__misc__"
+                                            ? "fa-solid fa-layer-group"
+                                            : "fa-solid fa-folder"
+                                        }
+                                      />
+                                    </span>
+                                    <input
+                                      className="sidebar-rename-input"
+                                      autoFocus
+                                      value={renameValue}
+                                      onChange={(e) =>
+                                        setRenameValue(e.target.value)
+                                      }
+                                      onBlur={commitRename}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter") commitRename();
+                                        if (e.key === "Escape")
+                                          setRenamingId(null);
+                                      }}
+                                    />
+                                    <button
+                                      className="rename-commit-btn"
+                                      onClick={commitRename}
+                                      aria-label="Confirm rename"
+                                    >
+                                      <i className="fa-solid fa-check" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    className={`playlist-item auto-lib-item${isSelected && !reorderMode ? " selected" : ""}`}
+                                    onClick={() => {
+                                      setSelectedView(viewKey);
+                                      setMobileSidebarOpen(false);
+                                    }}
+                                  >
+                                    <span
+                                      className={`playlist-cover ${libKey === "__misc__" ? "cover-misc" : "cover-teal"}`}
+                                    >
+                                      <i
+                                        className={
+                                          libKey === "__misc__"
+                                            ? "fa-solid fa-layer-group"
+                                            : "fa-solid fa-folder"
+                                        }
+                                      />
+                                    </span>
+                                    <span className="auto-lib-name">
+                                      {displayName}
+                                    </span>
+                                    <b>{count}</b>
+                                  </button>
+                                )}
+
+                                {!reorderMode && !isRenaming && (
+                                  <div
+                                    className="sidebar-item-options"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <button
+                                      className={`lib-options-btn${optionsOpen ? " open" : ""}`}
+                                      onClick={() =>
+                                        setOpenSidebarOptionsId(
+                                          optionsOpen ? null : `auto:${libKey}`,
+                                        )
+                                      }
+                                      aria-label={`Options for ${displayName}`}
+                                      aria-haspopup="true"
+                                      aria-expanded={optionsOpen}
+                                    >
+                                      <i className="fa-solid fa-ellipsis-vertical" />
+                                    </button>
+                                    {optionsOpen && (
+                                      <>
+                                        <div
+                                          style={{
+                                            position: "fixed",
+                                            inset: 0,
+                                            zIndex: 19,
+                                          }}
+                                          onClick={() =>
+                                            setOpenSidebarOptionsId(null)
+                                          }
+                                        />
+                                        <div
+                                          className="sidebar-options-popover"
+                                          role="menu"
+                                        >
+                                          <button
+                                            className="sidebar-options-item"
+                                            role="menuitem"
+                                            onClick={() =>
+                                              startRename(
+                                                `auto:${libKey}`,
+                                                displayName,
+                                              )
+                                            }
+                                          >
+                                            <i className="fa-solid fa-pencil" />{" "}
+                                            Rename
+                                          </button>
+                                          <div className="sidebar-options-divider" />
+                                          <button
+                                            className="sidebar-options-item danger"
+                                            role="menuitem"
+                                            onClick={() => {
+                                              removeAutoLibrary(libKey);
+                                              setOpenSidebarOptionsId(null);
+                                            }}
+                                          >
+                                            <i className="fa-solid fa-trash-can" />{" "}
+                                            Remove
+                                          </button>
+                                        </div>
+                                      </>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </>
+                      )}
+
+                      {/* ── User playlists ── */}
+                      {(reorderMode ? pendingPlaylists : playlists).length >
+                        0 && <p className="sidebar-sublabel">Playlists</p>}
+                      {(reorderMode ? pendingPlaylists : playlists).map(
+                        (playlist, index) => {
+                          const isSelected = selectedView === playlist.id;
+                          const isRenaming =
+                            renamingId === `playlist:${playlist.id}`;
+                          const optionsOpen =
+                            openSidebarOptionsId === `playlist:${playlist.id}`;
+                          const isDragging =
+                            sidebarDragKey === `playlist:${playlist.id}`;
+                          return (
+                            <div
+                              key={playlist.id}
+                              className={`playlist-item-wrap${isSelected && !reorderMode ? " selected" : ""}${isDragging ? " is-dragging" : ""}`}
+                              draggable={reorderMode}
+                              onDragStart={
+                                reorderMode
+                                  ? (e) => {
+                                      e.dataTransfer.setData(
+                                        "text/plain",
+                                        `playlist:${playlist.id}`,
+                                      );
+                                      setSidebarDragKey(
+                                        `playlist:${playlist.id}`,
+                                      );
+                                    }
+                                  : undefined
+                              }
+                              onDragOver={
+                                reorderMode
+                                  ? (e) => e.preventDefault()
+                                  : undefined
+                              }
+                              onDrop={
+                                reorderMode
+                                  ? (e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      const draggedKey =
+                                        e.dataTransfer.getData("text/plain") ||
+                                        sidebarDragKey;
+                                      if (draggedKey?.startsWith("playlist:"))
+                                        reorderSidebarPlaylist(
+                                          draggedKey.slice(9),
+                                          playlist.id,
+                                        );
+                                      setSidebarDragKey(null);
+                                    }
+                                  : undefined
+                              }
+                              onDragEnd={
+                                reorderMode
+                                  ? () => setSidebarDragKey(null)
+                                  : undefined
+                              }
+                            >
+                              {reorderMode && (
+                                <div
+                                  className="sidebar-reorder-controls"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <span
+                                    className="sidebar-grip"
+                                    title="Drag to reorder"
+                                  >
+                                    <i className="fa-solid fa-grip-vertical" />
+                                  </span>
+                                  <div className="sidebar-move-buttons">
+                                    <button
+                                      type="button"
+                                      className="track-move-btn"
+                                      disabled={index === 0}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        moveSidebarPlaylist(playlist.id, "up");
+                                      }}
+                                      title="Move up"
+                                      aria-label="Move up"
+                                    >
+                                      <i className="fa-solid fa-chevron-up" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="track-move-btn"
+                                      disabled={
+                                        index ===
+                                        (reorderMode
+                                          ? pendingPlaylists
+                                          : playlists
+                                        ).length -
+                                          1
+                                      }
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        moveSidebarPlaylist(
+                                          playlist.id,
+                                          "down",
+                                        );
+                                      }}
+                                      title="Move down"
+                                      aria-label="Move down"
+                                    >
+                                      <i className="fa-solid fa-chevron-down" />
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {isRenaming ? (
+                                <div className="sidebar-rename-row">
+                                  <span className="playlist-cover cover-violet">
+                                    <i className="fa-solid fa-list" />
+                                  </span>
+                                  <input
+                                    className="sidebar-rename-input"
+                                    autoFocus
+                                    value={renameValue}
+                                    onChange={(e) =>
+                                      setRenameValue(e.target.value)
+                                    }
+                                    onBlur={commitRename}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") commitRename();
+                                      if (e.key === "Escape")
+                                        setRenamingId(null);
+                                    }}
+                                  />
+                                  <button
+                                    className="rename-commit-btn"
+                                    onClick={commitRename}
+                                    aria-label="Confirm rename"
+                                  >
+                                    <i className="fa-solid fa-check" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  className={`playlist-item auto-lib-item${isSelected && !reorderMode ? " selected" : ""}`}
+                                  onClick={() => {
+                                    setSelectedView(playlist.id);
+                                    setMobileSidebarOpen(false);
+                                  }}
+                                >
+                                  <span className="playlist-cover cover-violet">
+                                    <i className="fa-solid fa-list" />
+                                  </span>
+                                  <span className="auto-lib-name">
+                                    {playlist.name}
+                                  </span>
+                                  <b>
+                                    {
+                                      playlist.trackIds.filter((id) =>
+                                        trackIdSet.has(id),
+                                      ).length
+                                    }
+                                  </b>
+                                </button>
+                              )}
+
+                              {!reorderMode && !isRenaming && (
+                                <div
+                                  className="sidebar-item-options"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    className={`lib-options-btn${optionsOpen ? " open" : ""}`}
+                                    onClick={() =>
+                                      setOpenSidebarOptionsId(
+                                        optionsOpen
+                                          ? null
+                                          : `playlist:${playlist.id}`,
+                                      )
+                                    }
+                                    aria-label={`Options for ${playlist.name}`}
+                                    aria-haspopup="true"
+                                    aria-expanded={optionsOpen}
+                                  >
+                                    <i className="fa-solid fa-ellipsis-vertical" />
+                                  </button>
+                                  {optionsOpen && (
+                                    <>
+                                      <div
+                                        style={{
+                                          position: "fixed",
+                                          inset: 0,
+                                          zIndex: 19,
+                                        }}
+                                        onClick={() =>
+                                          setOpenSidebarOptionsId(null)
+                                        }
+                                      />
+                                      <div
+                                        className="sidebar-options-popover"
+                                        role="menu"
+                                      >
+                                        <button
+                                          className="sidebar-options-item"
+                                          role="menuitem"
+                                          onClick={() =>
+                                            startRename(
+                                              `playlist:${playlist.id}`,
+                                              playlist.name,
+                                            )
+                                          }
+                                        >
+                                          <i className="fa-solid fa-pencil" />{" "}
+                                          Rename
+                                        </button>
+                                        <div className="sidebar-options-divider" />
+                                        <button
+                                          className="sidebar-options-item danger"
+                                          role="menuitem"
+                                          onClick={() =>
+                                            deletePlaylist(playlist.id)
+                                          }
+                                        >
+                                          <i className="fa-solid fa-trash-can" />{" "}
+                                          Delete
+                                        </button>
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        },
+                      )}
+
+                      {!reorderMode && (
+                        <button
+                          className="playlist-item new-playlist-button"
+                          onClick={() => openPlaylistModal()}
+                        >
+                          <span className="playlist-cover cover-gold">
+                            <i className="fa-solid fa-plus" />
+                          </span>
+                          <span>New playlist</span>
+                        </button>
+                      )}
+
+                      {reorderMode && (
+                        <div className="reorder-actions">
+                          <button
+                            className="reorder-cancel-btn"
+                            onClick={() => setReorderMode(false)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            className="reorder-save-btn"
+                            onClick={saveReorder}
+                          >
+                            <i className="fa-solid fa-check" /> Save order
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="sidebar-footer">
+                      <div>
+                        <span className="status-dot" />{" "}
+                        {loadedSources.length > 1
+                          ? `${loadedSources.length} folders connected`
+                          : localSession
+                            ? `Offline folder: ${localSession.label}`
+                            : isLocalMode
+                              ? "Local path connected"
+                              : "Library connected"}
+                      </div>
+                      <button
+                        type="button"
+                        className="sidebar-switch-btn sidebar-add-source-btn"
+                        onClick={() => {
+                          setAddSourceError(null);
+                          setInsidePathInput("");
+                          setShowAddSourceModal(true);
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <i className="fa-solid fa-folder-plus" /> Add folder /
+                        path
+                      </button>
+                      <button
+                        type="button"
+                        className="sidebar-switch-btn"
+                        onClick={() => {
+                          setMobileSidebarOpen(false);
+                          disconnectLibrary();
+                        }}
+                      >
+                        <i className="fa-solid fa-arrow-right-from-bracket" />{" "}
+                        Switch / disconnect
+                      </button>
+                      {!isAppInstalled &&
+                        (deferredInstallPrompt || isIosBrowser) && (
+                          <button
+                            type="button"
+                            className="sidebar-switch-btn sidebar-install-btn"
+                            onClick={() => void handleInstallApp()}
+                          >
+                            <i className="fa-solid fa-download" /> Install app
+                          </button>
+                        )}
+                    </div>
+                  </aside>
+
+                  <main className="content-area">
+                    <header className="topbar">
+                      <button
+                        className="hamburger-btn"
+                        onClick={() => setMobileSidebarOpen(true)}
+                        aria-label="Open sidebar"
+                      >
+                        <i className="fa-solid fa-bars" />
+                      </button>
+                      <span className="topbar-mobile-brand">
+                        <img
+                          src="/hymnora-favicon.svg"
+                          alt="Hymnora"
+                          className="brand-mark small"
+                        />
+                        <span>Hymnora</span>
+                      </span>
+                      <div className="search-box">
+                        <i className="fa-solid fa-magnifying-glass" />
+                        <input
+                          value={query}
+                          onChange={(event) => setQuery(event.target.value)}
+                          placeholder="Search your library"
+                        />
+                      </div>
+                      <Link
+                        to="/profile"
+                        className="topbar-avatar"
+                        aria-label="Profile"
+                      >
+                        {userProfile?.picture ? (
+                          <img
+                            src={userProfile.picture}
+                            alt="Avatar"
+                            style={{
+                              width: "100%",
+                              height: "100%",
+                              borderRadius: "50%",
+                              objectFit: "cover",
+                            }}
+                          />
+                        ) : (
+                          "N"
+                        )}
+                      </Link>
+                    </header>
+
+                    <Routes>
+                      <Route
+                        path="/profile"
+                        element={
+                          <div className="profile-view">
+                            <Link
+                              to="/player"
+                              className="profile-back-btn"
+                              aria-label="Back to player"
+                            >
+                              <i className="fa-solid fa-arrow-left" />
+                            </Link>
+                            <div
+                              className="profile-avatar-large"
+                              style={
+                                userProfile?.picture
+                                  ? { background: "none" }
+                                  : undefined
+                              }
+                            >
+                              {userProfile?.picture ? (
+                                <img
+                                  src={userProfile.picture}
+                                  alt="Avatar"
+                                  style={{
+                                    width: "100%",
+                                    height: "100%",
+                                    borderRadius: "50%",
+                                    objectFit: "cover",
+                                  }}
+                                />
+                              ) : (
+                                "N"
+                              )}
+                            </div>
+                            <h2>
+                              {userProfile?.name ||
+                                (localSession
+                                  ? localSession.label
+                                  : "Your Profile")}
+                            </h2>
+                            <p>
+                              {userProfile?.email ||
+                                (localSession
+                                  ? "Offline local folder on this device"
+                                  : `Connected via: ${sourceKey}`)}
+                            </p>
+                            <div className="profile-stats">
+                              <div className="stat-box">
+                                <strong>{tracks.length}</strong>
+                                <span>Tracks Loaded</span>
+                              </div>
+                              <div className="stat-box">
+                                <strong>{playlists.length}</strong>
+                                <span>Playlists</span>
+                              </div>
+                            </div>
+                            <button
+                              className="logout-btn"
+                              onClick={disconnectLibrary}
+                            >
+                              <i className="fa-solid fa-arrow-right-from-bracket" />{" "}
+                              {localSession
+                                ? "Switch / Disconnect Folder"
+                                : "Logout Session"}
+                            </button>
+                          </div>
+                        }
+                      />
+                      <Route
+                        path="/player"
+                        element={
+                          <>
+                            <section className="hero-banner">
+                              <div>
+                                <p className="eyebrow">
+                                  YOUR PERSONAL SOUNDTRACK
+                                </p>
+                                <h1>
+                                  Good {getGreeting()}
+                                  <span>.</span>
+                                </h1>
+                                <p className="hero-caption">
+                                  Pick up where you left off.
+                                </p>
+                              </div>
+                              <div className="hero-art">
+                                <span>♪</span>
+                                <span>♫</span>
+                                <span>♩</span>
+                              </div>
+                            </section>
+
+                            <section className="library-section">
+                              <div className="section-heading">
+                                <div>
+                                  <p className="eyebrow">IN YOUR LIBRARY</p>
+                                  <h2>{viewTitle}</h2>
+                                </div>
+                                <div className="library-tools">
+                                  {trackReorderMode ? (
+                                    <>
+                                      <button
+                                        className="reorder-cancel-btn"
+                                        onClick={cancelTrackReorder}
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        className="reorder-save-btn"
+                                        onClick={saveTrackReorder}
+                                      >
+                                        <i className="fa-solid fa-check" /> Save
+                                        order
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="library-search-box">
+                                        <i className="fa-solid fa-magnifying-glass" />
+                                        <input
+                                          type="search"
+                                          value={query}
+                                          onChange={(event) =>
+                                            setQuery(event.target.value)
+                                          }
+                                          placeholder="Search songs…"
+                                          aria-label="Search songs in this list"
+                                        />
+                                        {query && (
+                                          <button
+                                            type="button"
+                                            className="library-search-clear"
+                                            onClick={() => setQuery("")}
+                                            aria-label="Clear song search"
+                                            title="Clear search"
+                                          >
+                                            <i className="fa-solid fa-xmark" />
+                                          </button>
+                                        )}
+                                      </div>
+                                      <select
+                                        value={sortMode}
+                                        onChange={(event) =>
+                                          setSortMode(
+                                            event.target.value as SortMode,
+                                          )
+                                        }
+                                        aria-label="Sort songs"
+                                      >
+                                        <option value="custom">
+                                          Custom order
+                                        </option>
+                                        <option value="name-asc">
+                                          Name A-Z
+                                        </option>
+                                        <option value="name-desc">
+                                          Name Z-A
+                                        </option>
+                                      </select>
+                                      {sortMode === "custom" &&
+                                        visibleTracks.length > 1 && (
+                                          <button
+                                            className="reorder-trigger-btn"
+                                            onClick={enterTrackReorderMode}
+                                            title="Reorder songs in this list"
+                                            aria-label="Reorder songs"
+                                          >
+                                            <i className="fa-solid fa-arrows-up-down" />{" "}
+                                            Reorder
+                                          </button>
+                                        )}
+                                      {folderBasePrefix !== null &&
+                                        (selectedSubfolder !== "" ||
+                                          childFolders.length > 0) && (
+                                          <button
+                                            type="button"
+                                            className={`folder-toggle-btn ${showFolderBar || selectedSubfolder ? "active" : ""}`}
+                                            onClick={() =>
+                                              setShowFolderBar((prev) => !prev)
+                                            }
+                                            aria-expanded={showFolderBar}
+                                            aria-controls="nested-folder-panel"
+                                            title={
+                                              showFolderBar
+                                                ? "Hide folders"
+                                                : "Show folders"
+                                            }
+                                          >
+                                            <i
+                                              className="fa-solid fa-folder-tree"
+                                              aria-hidden="true"
+                                            />
+                                            <span className="folder-toggle-label">
+                                              {selectedSubfolder
+                                                ? selectedSubfolder
+                                                    .split("/")
+                                                    .pop()
+                                                : "Folders"}
+                                            </span>
+                                            {childFolders.length > 0 && (
+                                              <span className="folder-toggle-count">
+                                                {childFolders.length}
+                                              </span>
+                                            )}
+                                            <i
+                                              className={`fa-solid ${showFolderBar ? "fa-chevron-up" : "fa-chevron-down"}`}
+                                              aria-hidden="true"
+                                            />
+                                          </button>
+                                        )}
+                                      <span
+                                        className="track-count"
+                                        title={`${songsPerScreen} songs fit per screen`}
+                                      >
+                                        {visibleTracks.length}{" "}
+                                        {visibleTracks.length === 1
+                                          ? "song"
+                                          : "songs"}
+                                        {visibleTracks.length > songsPerScreen
+                                          ? ` · ${songsPerScreen}/screen`
+                                          : ""}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                              {error && (
+                                <div
+                                  className="local-notice-banner"
+                                  style={{
+                                    borderColor: "rgba(255, 157, 134, 0.45)",
+                                    background: "rgba(255, 157, 134, 0.1)",
+                                    color: "#ffb8a6",
+                                  }}
+                                >
+                                  <span>
+                                    <i className="fa-solid fa-triangle-exclamation" />{" "}
+                                    {error}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setError(null)}
+                                    aria-label="Dismiss error"
+                                  >
+                                    <i className="fa-solid fa-xmark" />
+                                  </button>
+                                </div>
+                              )}
+
+                              {localNotice && (
+                                <div className="local-notice-banner">
+                                  <span>
+                                    <i className="fa-solid fa-circle-info" />{" "}
+                                    {localNotice}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setLocalNotice(null)}
+                                    aria-label="Dismiss notice"
+                                  >
+                                    <i className="fa-solid fa-xmark" />
+                                  </button>
+                                </div>
+                              )}
+
+                              {showFolderBar &&
+                                folderBasePrefix !== null &&
+                                (selectedSubfolder !== "" ||
+                                  childFolders.length > 0) && (
+                                  <div
+                                    id="nested-folder-panel"
+                                    className="nested-folder-bar"
+                                  >
+                                    <div className="nested-folder-header">
+                                      <div className="folder-breadcrumbs">
+                                        <button
+                                          type="button"
+                                          className={`breadcrumb-btn ${!selectedSubfolder ? "active" : ""}`}
+                                          onClick={() =>
+                                            setSelectedSubfolder("")
+                                          }
+                                        >
+                                          <i className="fa-solid fa-folder-open" />{" "}
+                                          {folderBasePrefix === ""
+                                            ? localSession?.label ||
+                                              "All folders"
+                                            : libDisplayName(folderBasePrefix)}
+                                        </button>
+                                        {selectedSubfolder &&
+                                          selectedSubfolder
+                                            .split("/")
+                                            .slice(folderBasePrefix ? 1 : 0)
+                                            .map((segment, idx, arr) => {
+                                              const baseParts = folderBasePrefix
+                                                ? [folderBasePrefix]
+                                                : [];
+                                              const targetPath = [
+                                                ...baseParts,
+                                                ...arr.slice(0, idx + 1),
+                                              ].join("/");
+                                              const isLast =
+                                                idx === arr.length - 1;
+                                              return (
+                                                <span
+                                                  key={targetPath}
+                                                  style={{
+                                                    display: "inline-flex",
+                                                    alignItems: "center",
+                                                    gap: "6px",
+                                                  }}
+                                                >
+                                                  <span className="breadcrumb-sep">
+                                                    <i className="fa-solid fa-chevron-right" />
+                                                  </span>
+                                                  <button
+                                                    type="button"
+                                                    className={`breadcrumb-btn ${isLast ? "active" : ""}`}
+                                                    onClick={() =>
+                                                      setSelectedSubfolder(
+                                                        targetPath,
+                                                      )
+                                                    }
+                                                  >
+                                                    {segment}
+                                                  </button>
+                                                </span>
+                                              );
+                                            })}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className="nested-folder-close"
+                                        onClick={() => setShowFolderBar(false)}
+                                        aria-label="Hide folders"
+                                        title="Hide folders"
+                                      >
+                                        <i
+                                          className="fa-solid fa-chevron-up"
+                                          aria-hidden="true"
+                                        />{" "}
+                                        Hide
+                                      </button>
+                                    </div>
+                                    {childFolders.length > 0 && (
+                                      <div className="subfolder-chips">
+                                        {childFolders.map((folder) => (
+                                          <button
+                                            key={folder.fullPath}
+                                            type="button"
+                                            className="subfolder-chip"
+                                            onClick={() =>
+                                              setSelectedSubfolder(
+                                                folder.fullPath,
+                                              )
+                                            }
+                                          >
+                                            <i className="fa-solid fa-folder" />
+                                            {folder.name}
+                                            <span>{folder.count}</span>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+
+                              {visibleTracks.length > 0 ? (
+                                <div
+                                  ref={setTrackListContainer}
+                                  className="track-list-viewport"
+                                  onScroll={(e) =>
+                                    setListScrollTop(e.currentTarget.scrollTop)
+                                  }
+                                >
+                                  <div
+                                    className="track-list-spacer"
+                                    style={{
+                                      height: `${totalVirtualHeight}px`,
+                                    }}
+                                  >
+                                    {virtualTracks.map((track, offset) => {
+                                      const index = virtualStartIndex + offset;
+                                      const isCurrent =
+                                        current?.providerFileId ===
+                                        track.providerFileId;
+                                      const isDragging =
+                                        draggedTrackId === track.providerFileId;
+                                      const isDropTarget =
+                                        dropTargetTrackId ===
+                                        track.providerFileId;
+                                      const popoverOpen =
+                                        openPopoverTrackId ===
+                                        track.providerFileId;
+                                      const openDown =
+                                        index * rowHeight - listScrollTop < 180;
+                                      return (
+                                        <div
+                                          className={`track-row virtual-row ${isCurrent ? "is-current" : ""} ${isDragging ? "is-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""} ${trackReorderMode ? "reorder-active" : ""}`}
+                                          key={track.providerFileId}
+                                          data-track-id={track.providerFileId}
+                                          style={{
+                                            height: `${rowHeight}px`,
+                                            transform: `translateY(${index * rowHeight}px)`,
+                                            zIndex: popoverOpen
+                                              ? 25
+                                              : undefined,
+                                          }}
+                                          draggable={trackReorderMode}
+                                          role="button"
+                                          tabIndex={0}
+                                          onDragStart={
+                                            trackReorderMode
+                                              ? (e) => {
+                                                  e.dataTransfer.effectAllowed =
+                                                    "move";
+                                                  e.dataTransfer.setData(
+                                                    "text/plain",
+                                                    track.providerFileId,
+                                                  );
+                                                  setDraggedTrackId(
+                                                    track.providerFileId,
+                                                  );
+                                                }
+                                              : undefined
+                                          }
+                                          onDragOver={
+                                            trackReorderMode
+                                              ? (event) => {
+                                                  event.preventDefault();
+                                                  event.dataTransfer.dropEffect =
+                                                    "move";
+                                                  if (
+                                                    dropTargetTrackId !==
+                                                    track.providerFileId
+                                                  ) {
+                                                    setDropTargetTrackId(
+                                                      track.providerFileId,
+                                                    );
+                                                  }
+                                                }
+                                              : undefined
+                                          }
+                                          onDragLeave={
+                                            trackReorderMode
+                                              ? () => {
+                                                  if (
+                                                    dropTargetTrackId ===
+                                                    track.providerFileId
+                                                  ) {
+                                                    setDropTargetTrackId(null);
+                                                  }
+                                                }
+                                              : undefined
+                                          }
+                                          onDrop={
+                                            trackReorderMode
+                                              ? (e) => {
+                                                  e.preventDefault();
+                                                  e.stopPropagation();
+                                                  const draggedId =
+                                                    e.dataTransfer.getData(
+                                                      "text/plain",
+                                                    ) || draggedTrackId;
+                                                  if (
+                                                    draggedId &&
+                                                    draggedId !==
+                                                      track.providerFileId
+                                                  ) {
+                                                    reorderTrack(
+                                                      draggedId,
+                                                      track.providerFileId,
+                                                    );
+                                                  }
+                                                  setDraggedTrackId(null);
+                                                  setDropTargetTrackId(null);
+                                                }
+                                              : undefined
+                                          }
+                                          onDragEnd={
+                                            trackReorderMode
+                                              ? () => {
+                                                  setDraggedTrackId(null);
+                                                  setDropTargetTrackId(null);
+                                                }
+                                              : undefined
+                                          }
+                                          onClick={
+                                            trackReorderMode
+                                              ? undefined
+                                              : () => playTrack(track)
+                                          }
+                                          onKeyDown={(event) => {
+                                            if (
+                                              !trackReorderMode &&
+                                              (event.key === "Enter" ||
+                                                event.key === " ")
+                                            )
+                                              playTrack(track);
+                                          }}
+                                        >
+                                          {trackReorderMode && (
+                                            <div
+                                              className="track-reorder-controls"
+                                              onClick={(e) =>
+                                                e.stopPropagation()
+                                              }
+                                            >
+                                              {/* <span
+                                          className="track-grip"
+                                          title="Hold & drag to reorder"
+                                          onPointerDown={(e) => {
+                                            if (e.button !== 0) return;
+                                            e.stopPropagation();
+                                            e.currentTarget.setPointerCapture(e.pointerId);
+                                            setDraggedTrackId(track.providerFileId);
+                                            pointerDragState.current = {
+                                              pointerId: e.pointerId,
+                                              trackId: track.providerFileId,
+                                              targetId: null,
+                                            };
+                                          }}
+                                          onPointerMove={(e) => {
+                                            if (!pointerDragState.current || pointerDragState.current.pointerId !== e.pointerId) return;
+                                            e.stopPropagation();
+                                            const element = document.elementFromPoint(e.clientX, e.clientY);
+                                            const row = element?.closest<HTMLElement>("[data-track-id]");
+                                            const targetId = row?.dataset.trackId ?? null;
+                                            if (targetId && targetId !== pointerDragState.current.trackId) {
+                                              pointerDragState.current.targetId = targetId;
+                                              setDropTargetTrackId(targetId);
+                                            } else if (!targetId) {
+                                              setDropTargetTrackId(null);
+                                            }
+                                          }}
+                                          onPointerUp={(e) => {
+                                            if (!pointerDragState.current || pointerDragState.current.pointerId !== e.pointerId) return;
+                                            e.stopPropagation();
+                                            try {
+                                              e.currentTarget.releasePointerCapture(e.pointerId);
+                                            } catch {}
+                                            const { trackId, targetId } = pointerDragState.current;
+                                            if (targetId && targetId !== trackId) {
+                                              reorderTrack(trackId, targetId);
+                                            }
+                                            pointerDragState.current = null;
+                                            setDraggedTrackId(null);
+                                            setDropTargetTrackId(null);
+                                          }}
+                                          onPointerCancel={() => {
+                                            pointerDragState.current = null;
+                                            setDraggedTrackId(null);
+                                            setDropTargetTrackId(null);
+                                          }}
+                                        >
+                                          <i className="fa-solid fa-grip-vertical" />
+                                        </span> */}
+                                              <div className="track-move-buttons">
+                                                <button
+                                                  type="button"
+                                                  className="track-move-btn"
+                                                  disabled={index === 0}
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    moveTrackInList(
+                                                      track.providerFileId,
+                                                      "up",
+                                                    );
+                                                  }}
+                                                  title="Move up"
+                                                  aria-label="Move track up"
+                                                >
+                                                  <i className="fa-solid fa-chevron-up" />
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className="track-move-btn"
+                                                  disabled={
+                                                    index ===
+                                                    visibleTracks.length - 1
+                                                  }
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    moveTrackInList(
+                                                      track.providerFileId,
+                                                      "down",
+                                                    );
+                                                  }}
+                                                  title="Move down"
+                                                  aria-label="Move track down"
+                                                >
+                                                  <i className="fa-solid fa-chevron-down" />
+                                                </button>
+                                              </div>
+                                            </div>
+                                          )}
+                                          <span className="track-number">
+                                            {isCurrent && isPlaying ? (
+                                              <span className="equalizer">
+                                                <i />
+                                                <i />
+                                                <i />
+                                              </span>
+                                            ) : (
+                                              String(index + 1).padStart(
+                                                2,
+                                                "00",
+                                              )
+                                            )}
+                                          </span>
+                                          <span
+                                            className={`track-art art-${index % 5}`}
+                                          >
+                                            <i
+                                              className={
+                                                isCurrent && isPlaying
+                                                  ? "fa-solid fa-pause"
+                                                  : "fa-solid fa-music"
+                                              }
+                                            />
+                                          </span>
+                                          {(() => {
+                                            const { title, ext } =
+                                              splitSongNameAndExt(track.name);
+                                            return (
+                                              <>
+                                                <span className="track-info">
+                                                  <strong>{title}</strong>
+                                                  <small>
+                                                    {track.folderPath
+                                                      ? track.folderPath
+                                                      : isLocalMode
+                                                        ? "Local library"
+                                                        : "Cloud library"}
+                                                  </small>
+                                                </span>
+                                                {ext && (
+                                                  <span className="track-ext-badge">
+                                                    {ext}
+                                                  </span>
+                                                )}
+                                              </>
+                                            );
+                                          })()}
+
+                                          {/* Per-track action area */}
+                                          <div
+                                            className="track-menu-wrap"
+                                            onClick={(e) => e.stopPropagation()}
+                                          >
+                                            {selectedView === "liked" ? (
+                                              <button
+                                                className="track-action remove-track"
+                                                onClick={() =>
+                                                  removeFromCurrentList(track)
+                                                }
+                                                aria-label={`Unlike ${track.name}`}
+                                              >
+                                                <i className="fa-solid fa-trash-can" />
+                                              </button>
+                                            ) : selectedPlaylist ? (
+                                              <button
+                                                className="track-action remove-track"
+                                                onClick={() =>
+                                                  removeFromCurrentList(track)
+                                                }
+                                                aria-label={`Remove ${track.name} from playlist`}
+                                              >
+                                                <i className="fa-solid fa-trash-can" />
+                                              </button>
+                                            ) : (
+                                              <button
+                                                className={`track-menu-btn${popoverOpen ? " open" : ""}`}
+                                                aria-label="Playlist options"
+                                                aria-haspopup="true"
+                                                aria-expanded={popoverOpen}
+                                                onClick={() =>
+                                                  setOpenPopoverTrackId(
+                                                    popoverOpen
+                                                      ? null
+                                                      : track.providerFileId,
+                                                  )
+                                                }
+                                              >
+                                                <i className="fa-solid fa-ellipsis-vertical" />
+                                              </button>
+                                            )}
+
+                                            {/* Playlist assignment popover */}
+                                            {popoverOpen && (
+                                              <>
+                                                {/* Backdrop to close on outside click */}
+                                                <div
+                                                  style={{
+                                                    position: "fixed",
+                                                    inset: 0,
+                                                    zIndex: 19,
+                                                  }}
+                                                  onClick={() =>
+                                                    setOpenPopoverTrackId(null)
+                                                  }
+                                                />
+                                                <div
+                                                  className={`track-popover${openDown ? " open-down" : ""}`}
+                                                  role="menu"
+                                                >
+                                                  <div className="track-popover-label">
+                                                    Add to playlist
+                                                  </div>
+                                                  {playlists.length === 0 && (
+                                                    <div
+                                                      className="track-popover-item"
+                                                      style={{
+                                                        color: "#666b60",
+                                                        cursor: "default",
+                                                        fontSize: 12,
+                                                      }}
+                                                    >
+                                                      No playlists yet
+                                                    </div>
+                                                  )}
+                                                  {playlists.map((pl) => {
+                                                    const already =
+                                                      pl.trackIds.includes(
+                                                        track.providerFileId,
+                                                      );
+                                                    return (
+                                                      <button
+                                                        key={pl.id}
+                                                        className={`track-popover-item${already ? " in-playlist" : ""}`}
+                                                        role="menuitem"
+                                                        onClick={() =>
+                                                          already
+                                                            ? removeTrackFromPlaylist(
+                                                                track,
+                                                                pl.id,
+                                                              )
+                                                            : addTrackToPlaylist(
+                                                                track,
+                                                                pl.id,
+                                                              )
+                                                        }
+                                                      >
+                                                        <i
+                                                          className={
+                                                            already
+                                                              ? "fa-solid fa-circle-check"
+                                                              : "fa-regular fa-circle"
+                                                          }
+                                                        />
+                                                        {pl.name}
+                                                      </button>
+                                                    );
+                                                  })}
+                                                  <div className="track-popover-divider" />
+                                                  <button
+                                                    className="track-popover-item new-pl"
+                                                    role="menuitem"
+                                                    onClick={() =>
+                                                      openPlaylistModal(track)
+                                                    }
+                                                  >
+                                                    <i className="fa-solid fa-plus" />{" "}
+                                                    New playlist
+                                                  </button>
+                                                </div>
+                                              </>
+                                            )}
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="empty-state">
+                                  <span>⌕</span>
+                                  <h3>No songs found</h3>
+                                  <p>Try a different search.</p>
+                                </div>
+                              )}
+                            </section>
+                          </>
+                        }
+                      />
+                      <Route
+                        path="/"
+                        element={<Navigate to="/player" replace />}
+                      />
+                      <Route
+                        path="*"
+                        element={<Navigate to="/player" replace />}
+                      />
+                    </Routes>
+                  </main>
+
+                  {showNowPlayingRail && (
+                    <aside
+                      className="now-playing-rail"
+                      aria-label="Now Playing details"
+                    >
+                      <div className="rail-header">
+                        <span className="rail-heading">{viewTitle}</span>
+                        <div className="rail-header-actions">
+                          {current && (
+                            <button
+                              type="button"
+                              className="rail-icon-btn"
+                              onClick={() => setIsPlayerMaximized(true)}
+                              title="Open fullscreen player (F)"
+                              aria-label="Open fullscreen player"
+                            >
+                              <i className="fa-solid fa-up-right-and-down-left-from-center" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="rail-icon-btn"
+                            onClick={() => setShowNowPlayingRail(false)}
+                            title="Hide Now Playing panel"
+                            aria-label="Hide Now Playing panel"
+                          >
+                            <i className="fa-solid fa-xmark" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rail-scroll">
+                        <div
+                          className="rail-art-card"
+                          onClick={() => current && setIsPlayerMaximized(true)}
+                          style={{ cursor: current ? "pointer" : "default" }}
+                          title={
+                            current
+                              ? "Click to open fullscreen player"
+                              : undefined
+                          }
+                        >
+                          {currentArtSrc ? (
+                            <img
+                              src={currentArtSrc}
+                              alt={
+                                currentMetadata?.title ||
+                                trackTitleWithoutExt(current?.name) ||
+                                "Album art"
+                              }
+                            />
+                          ) : (
+                            <div className="rail-art-placeholder">
+                              <i
+                                className={
+                                  current
+                                    ? "fa-solid fa-music"
+                                    : "fa-solid fa-compact-disc"
+                                }
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="rail-track-meta">
+                          <div className="rail-title-row">
+                            <div className="rail-title-block">
+                              <h3>
+                                {currentMetadata?.title ||
+                                  trackTitleWithoutExt(current?.name) ||
+                                  "Nothing playing yet"}
+                              </h3>
+                              <p>
+                                {currentMetadata?.artist ||
+                                  (current
+                                    ? current.folderPath ||
+                                      (isLocalMode
+                                        ? "Local library"
+                                        : "Cloud library")
+                                    : "Select any song from your library")}
+                              </p>
+                              {(() => {
+                                const q = getAudioQualityBadge(
+                                  currentMetadata,
+                                  current,
+                                );
+                                if (!q) return null;
+                                return (
+                                  <span
+                                    className={`audio-quality-badge ${q.tier}`}
+                                    title="Audio stream quality"
+                                  >
+                                    <i
+                                      className={
+                                        q.tier === "standard"
+                                          ? "fa-solid fa-wave-square"
+                                          : "fa-solid fa-gem"
+                                      }
+                                    />{" "}
+                                    {q.label}
+                                    {q.detail ? ` · ${q.detail}` : ""}
+                                  </span>
+                                );
+                              })()}
+                            </div>
+                            {current && (
+                              <button
+                                type="button"
+                                className={`heart-button ${currentIsLiked ? "liked" : ""}`}
+                                onClick={() => toggleLike()}
+                                aria-label={
+                                  currentIsLiked ? "Unlike song" : "Like song"
+                                }
+                                title={
+                                  currentIsLiked ? "Unlike song" : "Like song"
+                                }
+                              >
+                                <i className="fa-solid fa-heart" />
+                              </button>
+                            )}
+                          </div>
+
+                          {current &&
+                            (() => {
+                              const railAlbum = cleanMetaText(
+                                currentMetadata?.album,
+                              );
+                              const railYear = cleanMetaYear(
+                                currentMetadata?.year,
+                              );
+                              const railGenres = (currentMetadata?.genre ?? [])
+                                .map((g) => cleanMetaText(g))
+                                .filter((g): g is string => Boolean(g))
+                                .slice(0, 2);
+                              const railSize = formatFileSize(current.size);
+                              const railFolder = cleanMetaText(
+                                current.folderPath,
+                              );
+                              const railExt = splitSongNameAndExt(
+                                current.name,
+                              ).ext;
+                              if (
+                                !railAlbum &&
+                                railYear === undefined &&
+                                railGenres.length === 0 &&
+                                !railSize &&
+                                !railFolder &&
+                                !railExt
+                              ) {
+                                return null;
+                              }
+                              return (
+                                <div className="rail-meta-chips">
+                                  {Boolean(railExt) && (
+                                    <span className="rail-chip rail-chip-ext">
+                                      {railExt}
+                                    </span>
+                                  )}
+                                  {Boolean(railAlbum) && (
+                                    <span className="rail-chip">
+                                      <i className="fa-solid fa-record-vinyl" />{" "}
+                                      {railAlbum}
+                                    </span>
+                                  )}
+                                  {railYear !== undefined && (
+                                    <span className="rail-chip">
+                                      {railYear}
+                                    </span>
+                                  )}
+                                  {railGenres.map((g) => (
+                                    <span className="rail-chip" key={g}>
+                                      {g}
+                                    </span>
+                                  ))}
+                                  {Boolean(railSize) && (
+                                    <span className="rail-chip">
+                                      {railSize}
+                                    </span>
+                                  )}
+                                  {Boolean(railFolder) && (
+                                    <span className="rail-chip">
+                                      <i className="fa-solid fa-folder-open" />{" "}
+                                      {railFolder}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                        </div>
+
+                        <div className="rail-queue-card">
+                          <div className="rail-queue-header">
+                            <strong>Up next</strong>
+                            {current && (
+                              <button
+                                type="button"
+                                className="rail-open-fs-link"
+                                onClick={() => setIsPlayerMaximized(true)}
+                              >
+                                Full view
+                              </button>
+                            )}
+                          </div>
+                          <div className="rail-queue-list">
+                            {(() => {
+                              const queue =
+                                visibleTracks.length > 0
+                                  ? visibleTracks
+                                  : tracks;
+                              if (!queue.length) {
+                                return (
+                                  <p className="rail-empty">
+                                    No songs in queue
+                                  </p>
+                                );
+                              }
+                              const currentIdx = current
+                                ? queue.findIndex(
+                                    (t) =>
+                                      t.providerFileId ===
+                                      current.providerFileId,
+                                  )
+                                : -1;
+                              const upcoming =
+                                currentIdx >= 0
+                                  ? [
+                                      ...queue.slice(
+                                        currentIdx + 1,
+                                        currentIdx + 12,
+                                      ),
+                                      ...queue.slice(
+                                        0,
+                                        Math.max(
+                                          0,
+                                          11 -
+                                            (queue.length - (currentIdx + 1)),
+                                        ),
+                                      ),
+                                    ].filter(
+                                      (t) =>
+                                        t.providerFileId !==
+                                        current?.providerFileId,
+                                    )
+                                  : queue.slice(0, 10);
+                              if (!upcoming.length) {
+                                return (
+                                  <p className="rail-empty">
+                                    Playing the only track in this list
+                                  </p>
+                                );
+                              }
+                              return upcoming.map((item) => {
+                                const { title, ext } = splitSongNameAndExt(
+                                  item.name,
+                                );
+                                return (
+                                  <button
+                                    type="button"
+                                    key={item.providerFileId}
+                                    className="rail-queue-row"
+                                    onClick={() => void playTrack(item)}
+                                  >
+                                    <span className="rail-queue-icon">
+                                      <i className="fa-solid fa-music" />
+                                    </span>
+                                    <span className="rail-queue-info">
+                                      <strong>{title}</strong>
+                                      <small>
+                                        {item.folderPath ||
+                                          (isLocalMode
+                                            ? "Local library"
+                                            : "Cloud library")}
+                                      </small>
+                                    </span>
+                                    {ext && (
+                                      <span className="track-ext-badge rail-ext-badge">
+                                        {ext}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              });
+                            })()}
+                          </div>
+                        </div>
+                      </div>
+                    </aside>
+                  )}
+                </div>
+
+                <>
+                  {/* Collapsed Mini-Player Pill */}
+                  {isPlayerMinimized ? (
+                    <div
+                      className="mini-player-pill"
+                      onClick={() => setIsPlayerMinimized(false)}
+                      onTouchStart={(e) => {
+                        e.stopPropagation();
+                        captureTouchStart(e);
+                      }}
+                      onTouchEnd={(e) => {
+                        e.stopPropagation();
+                        const delta = readTouchDelta(e);
+                        if (!delta) return;
+                        if (
+                          Math.abs(delta.dx) > 45 &&
+                          Math.abs(delta.dx) > Math.abs(delta.dy) * 1.3
+                        ) {
+                          if (delta.dx < 0) playNext();
+                          else playPrev();
+                        } else if (
+                          delta.dy < -36 &&
+                          Math.abs(delta.dy) > Math.abs(delta.dx) * 1.3
+                        ) {
+                          setIsPlayerMinimized(false);
+                        }
+                      }}
+                      title="Click or swipe to control"
+                    >
+                      <div className="mini-art-wrap">
+                        {currentArtSrc ? (
+                          <img
+                            className="mini-art"
+                            src={currentArtSrc}
+                            alt="Art"
+                          />
+                        ) : (
+                          <span className="mini-art-placeholder">
+                            <i className="fa-solid fa-music" />
+                          </span>
+                        )}
+                      </div>
+                      <div className="mini-info">
+                        <strong>
+                          {currentMetadata?.title ||
+                            trackTitleWithoutExt(current?.name) ||
+                            "No song playing"}
+                        </strong>
+                        <small>
+                          {currentMetadata?.artist ||
+                            current?.folderPath ||
+                            (isLocalMode ? "Local library" : "Cloud library")}
+                        </small>
+                      </div>
+                      <div
+                        className="mini-controls"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          className="mini-play-btn"
+                          onClick={togglePlayback}
+                          aria-label={isPlaying ? "Pause" : "Play"}
+                          title={isPlaying ? "Pause" : "Play"}
+                        >
+                          <i
+                            className={
+                              isPlaying
+                                ? "fa-solid fa-pause"
+                                : "fa-solid fa-play"
+                            }
+                          />
+                        </button>
+                        <button
+                          onClick={playNext}
+                          aria-label="Next song"
+                          title="Next song"
+                        >
+                          <i className="fa-solid fa-forward-step" />
+                        </button>
+                        <button
+                          className="mini-expand-btn"
+                          onClick={() => setIsPlayerMinimized(false)}
+                          title="Expand full player bar"
+                          aria-label="Expand player"
+                        >
+                          <i className="fa-solid fa-chevron-up" />
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      className="player-bar"
+                      onTouchStart={(e) => {
+                        e.stopPropagation();
+                        captureTouchStart(e);
+                      }}
+                      onTouchEnd={(e) => {
+                        e.stopPropagation();
+                        const delta = readTouchDelta(e);
+                        if (!delta || delta.isRange) return;
+                        if (
+                          Math.abs(delta.dx) > 55 &&
+                          Math.abs(delta.dx) > Math.abs(delta.dy) * 1.4
+                        ) {
+                          if (delta.dx < 0) playNext();
+                          else playPrev();
+                        } else if (
+                          Math.abs(delta.dy) > 45 &&
+                          Math.abs(delta.dy) > Math.abs(delta.dx) * 1.4
+                        ) {
+                          if (delta.dy < 0 && current)
+                            setIsPlayerMaximized(true);
+                          else if (delta.dy > 0) setIsPlayerMinimized(true);
+                        }
+                      }}
+                    >
+                      <div
+                        className="now-playing"
+                        onClick={() => current && setIsPlayerMaximized(true)}
+                        title={
+                          current ? "Click to open full player" : undefined
+                        }
+                        style={{ cursor: current ? "pointer" : "default" }}
+                      >
+                        {currentArtSrc ? (
+                          <img
+                            className="now-art"
+                            src={currentArtSrc}
+                            alt="Album art"
+                            style={{ objectFit: "cover", borderRadius: "4px" }}
+                          />
+                        ) : (
+                          <span className="now-art">
+                            <i
+                              className={
+                                current
+                                  ? "fa-solid fa-music"
+                                  : "fa-solid fa-minus"
+                              }
+                            />
+                          </span>
+                        )}
+                        <div>
+                          <strong>
+                            {currentMetadata?.title ||
+                              trackTitleWithoutExt(current?.name) ||
+                              "Choose a song to start listening"}
+                          </strong>
+                          <small>
+                            {decodingStatus ? (
+                              <span className="decoder-status-pill">
+                                <i className="fa-solid fa-spinner fa-spin" />{" "}
+                                {decodingStatus}
+                              </span>
+                            ) : currentMetadata?.artist ||
+                              currentMetadata?.album ? (
+                              [
+                                currentMetadata.artist,
+                                currentMetadata.album,
+                                currentMetadata.year,
+                                currentMetadata.genre?.join(", "),
+                              ]
+                                .filter(Boolean)
+                                .join(" • ")
+                            ) : current ? (
+                              current.folderPath ||
+                              (isLocalMode ? "Local library" : "Cloud library")
+                            ) : (
+                              "Your next favorite is waiting"
+                            )}
+                          </small>
+                        </div>
+                        <button
+                          className={`heart-button ${currentIsLiked ? "liked" : ""}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleLike();
+                          }}
+                          aria-label={
+                            currentIsLiked ? "Unlike song" : "Like song"
+                          }
+                          title={currentIsLiked ? "Unlike song" : "Like song"}
+                        >
+                          <i className="fa-solid fa-heart" />
+                        </button>
+                        <button
+                          className="player-size-btn player-min-mobile-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setIsPlayerMinimized(true);
+                          }}
+                          aria-label="Minimize player bar"
+                          title="Minimize player bar"
+                        >
+                          <i className="fa-solid fa-chevron-down" />
+                        </button>
+                      </div>
+                      <div className="player-controls">
+                        <div className="control-buttons">
+                          <button
+                            className={`spotify-ctrl-btn ${shuffle ? "control-active" : ""}`}
+                            onClick={() => setShuffle((value) => !value)}
+                            aria-label={
+                              shuffle ? "Disable shuffle" : "Enable shuffle"
+                            }
+                            title="Shuffle"
+                          >
+                            <i className="fa-solid fa-shuffle" />
+                          </button>
+                          <button
+                            className="spotify-ctrl-btn"
+                            onClick={playPrev}
+                            aria-label="Previous song"
+                            title="Previous (P)"
+                          >
+                            <i className="fa-solid fa-backward-step" />
+                          </button>
+                          <button
+                            className="spotify-ctrl-btn desktop-ctrl-btn"
+                            onClick={() => skipBy(-10)}
+                            aria-label="Rewind 10 seconds"
+                            title="Back 10s (←)"
+                          >
+                            <i className="fa-solid fa-rotate-left" />
+                          </button>
+                          <button
+                            className="play-button spotify-play-btn"
+                            onClick={togglePlayback}
+                            aria-label={isPlaying ? "Pause" : "Play"}
+                            title={isPlaying ? "Pause (Space)" : "Play (Space)"}
+                          >
+                            <i
+                              className={
+                                isPlaying
+                                  ? "fa-solid fa-pause"
+                                  : "fa-solid fa-play"
+                              }
+                            />
+                          </button>
+                          <button
+                            className="spotify-ctrl-btn desktop-ctrl-btn"
+                            onClick={() => skipBy(10)}
+                            aria-label="Forward 10 seconds"
+                            title="Forward 10s (→)"
+                          >
+                            <i className="fa-solid fa-rotate-right" />
+                          </button>
+                          <button
+                            className="spotify-ctrl-btn"
+                            onClick={playNext}
+                            aria-label="Next song"
+                            title="Next (N)"
+                          >
+                            <i className="fa-solid fa-forward-step" />
+                          </button>
+                          <button
+                            className={`spotify-ctrl-btn repeat-control ${
+                              repeatMode !== "none" ? "control-active" : ""
+                            }`}
+                            onClick={cycleRepeat}
+                            aria-label={`Repeat ${repeatMode}`}
+                            title={`Repeat ${repeatMode}`}
+                          >
+                            <i className="fa-solid fa-repeat" />
+                            {repeatMode === "one" && <small>1</small>}
+                          </button>
+                        </div>
+                        <div className="progress-row">
+                          <span>{formatTime(currentTime)}</span>
+                          <input
+                            type="range"
+                            min="0"
+                            max={duration || 0}
+                            step="0.1"
+                            value={Math.min(currentTime, duration || 0)}
+                            onChange={handleSeek}
+                            aria-label="Song progress"
+                          />
+                          <span>{formatTime(duration)}</span>
+                        </div>
+                      </div>
+                      <div className="volume-control">
+                        <button
+                          className={`volume-mute-btn ${isMuted ? "muted" : ""}`}
+                          onClick={() => {
+                            const nextMuted = !isMuted;
+                            setIsMuted(nextMuted);
+                            if (audioRef.current)
+                              audioRef.current.volume = nextMuted
+                                ? 0
+                                : volume || DEFAULT_VOLUME;
+                          }}
+                          aria-label={isMuted ? "Unmute" : "Mute"}
+                          title={isMuted ? "Unmute" : "Mute"}
+                        >
+                          <i
+                            className={
+                              isMuted || volume === 0
+                                ? "fa-solid fa-volume-xmark"
+                                : volume < 0.4
+                                  ? "fa-solid fa-volume-low"
+                                  : "fa-solid fa-volume-high"
+                            }
+                          />
+                        </button>
+                        <input
+                          type="range"
+                          min="0"
+                          max="1"
+                          step="0.01"
+                          value={isMuted ? 0 : volume}
+                          onChange={handleVolume}
+                          aria-label="Volume"
+                        />
+                        <span className="volume-percent">
+                          {Math.round((isMuted ? 0 : volume) * 100)}%
+                        </span>
+                        <button
+                          className={`player-size-btn desktop-rail-toggle ${showNowPlayingRail ? "control-active" : ""}`}
+                          onClick={() => setShowNowPlayingRail((prev) => !prev)}
+                          aria-label="Toggle Now Playing sidebar"
+                          title="Toggle Now Playing sidebar"
+                        >
+                          <i className="fa-solid fa-table-columns" />
+                        </button>
+                        <button
+                          className="player-size-btn desktop-ctrl-btn"
+                          disabled={!current}
+                          onClick={() => current && setIsPlayerMaximized(true)}
+                          aria-label="Open full player"
+                          title="Open full player (F)"
+                        >
+                          <i className="fa-solid fa-up-right-and-down-left-from-center" />
+                        </button>
+                        <button
+                          className="player-size-btn"
+                          onClick={() => setIsPlayerMinimized(true)}
+                          aria-label="Minimize player bar"
+                          title="Minimize player bar"
+                        >
+                          <i className="fa-solid fa-chevron-down" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Fullscreen Maximize Mode (Big Desktop Command Center + Clean Mobile View) */}
+                  {isPlayerMaximized && (
+                    <div
+                      className="fullscreen-player-overlay"
+                      role="dialog"
+                      aria-modal="true"
+                      onTouchStart={(e) => {
+                        e.stopPropagation();
+                        captureTouchStart(e);
+                      }}
+                      onTouchEnd={(e) => {
+                        e.stopPropagation();
+                        const delta = readTouchDelta(e);
+                        if (!delta || delta.isRange) return;
+                        if (
+                          delta.dy < -55 &&
+                          Math.abs(delta.dy) > Math.abs(delta.dx) * 1.3
+                        ) {
+                          setShowMobileQueue(true);
+                        } else if (
+                          delta.dy > 75 &&
+                          Math.abs(delta.dy) > Math.abs(delta.dx) * 1.4
+                        ) {
+                          if (showMobileQueue) setShowMobileQueue(false);
+                          else setIsPlayerMaximized(false);
+                        } else if (
+                          !showMobileQueue &&
+                          Math.abs(delta.dx) > 65 &&
+                          Math.abs(delta.dx) > Math.abs(delta.dy) * 1.4
+                        ) {
+                          if (delta.dx < 0) playNext();
+                          else playPrev();
+                        }
+                      }}
+                    >
+                      <div className="fs-ambient-bg" />
+                      <div className="fs-container">
+                        <header className="fs-top-bar">
+                          <button
+                            className="fs-icon-btn"
+                            onClick={() => setIsPlayerMaximized(false)}
+                            title="Minimize (Esc)"
+                            aria-label="Minimize"
+                          >
+                            <i className="fa-solid fa-chevron-down" />
+                          </button>
+                          <div className="fs-top-title">
+                            <span className="fs-sub-label">PLAYING FROM</span>
+                            <strong>{viewTitle}</strong>
+                          </div>
+                          <button
+                            className={`fs-icon-btn ${currentIsLiked ? "liked" : ""}`}
+                            onClick={() => toggleLike()}
+                            title={currentIsLiked ? "Unlike song" : "Like song"}
+                            aria-label={
+                              currentIsLiked ? "Unlike song" : "Like song"
+                            }
+                          >
+                            <i className="fa-solid fa-heart" />
+                          </button>
+                        </header>
+
+                        <main className="fs-main-content">
+                          <div className="fs-left-column">
+                            <div className="fs-stage-left">
+                              <div
+                                className="fs-art-container"
+                                onClick={() => {
+                                  const now = Date.now();
+                                  if (now - lastArtTapRef.current < 300) {
+                                    togglePlayback();
+                                    lastArtTapRef.current = 0;
+                                  } else {
+                                    lastArtTapRef.current = now;
+                                  }
+                                }}
+                                title="Double-tap to play/pause, swipe left/right to change track"
+                              >
+                                {currentArtSrc ? (
+                                  <img
+                                    className="fs-artwork"
+                                    src={currentArtSrc}
+                                    alt={
+                                      currentMetadata?.title ||
+                                      trackTitleWithoutExt(current?.name) ||
+                                      "Album art"
+                                    }
+                                  />
+                                ) : (
+                                  <div className="fs-artwork-placeholder">
+                                    <i className="fa-solid fa-music" />
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="fs-track-header">
+                                <div className="fs-track-meta">
+                                  <h2 className="fs-title">
+                                    {currentMetadata?.title ||
+                                      trackTitleWithoutExt(current?.name) ||
+                                      "No song selected"}
+                                  </h2>
+                                  <p
+                                    ref={fsArtistWrapRef}
+                                    className={`fs-artist${fsArtistMarquee.active ? " is-marquee" : ""}`}
+                                    style={
+                                      fsArtistMarquee.active
+                                        ? ({
+                                            "--marquee-distance": `-${fsArtistMarquee.distance}px`,
+                                            "--marquee-duration": `${fsArtistMarquee.duration}s`,
+                                          } as React.CSSProperties)
+                                        : undefined
+                                    }
+                                  >
+                                    <span
+                                      ref={fsArtistTextRef}
+                                      className="fs-artist-text"
+                                    >
+                                      {currentMetadata?.artist ||
+                                      currentMetadata?.album
+                                        ? [
+                                            currentMetadata.artist,
+                                            currentMetadata.album,
+                                            currentMetadata.year,
+                                          ]
+                                            .filter(Boolean)
+                                            .join(" • ")
+                                        : current?.folderPath ||
+                                          (isLocalMode
+                                            ? "Local library"
+                                            : "Cloud library")}
+                                    </span>
+                                  </p>
+                                  {(() => {
+                                    const q = getAudioQualityBadge(
+                                      currentMetadata,
+                                      current,
+                                    );
+                                    if (!current?.folderPath && !q) return null;
+                                    return (
+                                      <div className="fs-meta-pills">
+                                        {current?.folderPath && (
+                                          <span className="fs-folder-pill fs-desktop-only">
+                                            <i className="fa-solid fa-folder-open" />{" "}
+                                            {current.folderPath}
+                                          </span>
+                                        )}
+                                        {q && (
+                                          <span
+                                            className={`audio-quality-badge ${q.tier}`}
+                                          >
+                                            <i
+                                              className={
+                                                q.tier === "standard"
+                                                  ? "fa-solid fa-wave-square"
+                                                  : "fa-solid fa-gem"
+                                              }
+                                            />{" "}
+                                            {q.label}
+                                            {q.detail ? ` · ${q.detail}` : ""}
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="fs-controller-group">
+                              <div className="fs-progress-section">
+                                <input
+                                  type="range"
+                                  className="fs-seek-slider"
+                                  min="0"
+                                  max={duration || 0}
+                                  step="0.1"
+                                  value={Math.min(currentTime, duration || 0)}
+                                  onChange={handleSeek}
+                                  aria-label="Seek track"
+                                />
+                                <div className="fs-time-labels">
+                                  <span>{formatTime(currentTime)}</span>
+                                  <span>
+                                    -
+                                    {formatTime(
+                                      Math.max(
+                                        0,
+                                        (duration || 0) - currentTime,
+                                      ),
+                                    )}
+                                  </span>
+                                  <span>{formatTime(duration)}</span>
+                                </div>
+                              </div>
+
+                              <div className="fs-controls-section">
+                                <button
+                                  className={`fs-btn-secondary ${shuffle ? "control-active" : ""}`}
+                                  onClick={() => setShuffle((value) => !value)}
+                                  title="Shuffle"
+                                  aria-label="Shuffle"
+                                >
+                                  <i className="fa-solid fa-shuffle" />
+                                </button>
+                                <button
+                                  className="fs-btn-step"
+                                  onClick={playPrev}
+                                  title="Previous track (P)"
+                                  aria-label="Previous track"
+                                >
+                                  <i className="fa-solid fa-backward-step" />
+                                </button>
+                                <button
+                                  className="fs-btn-secondary"
+                                  onClick={() => skipBy(-10)}
+                                  title="Back 10s (←)"
+                                  aria-label="Rewind 10 seconds"
+                                >
+                                  <i className="fa-solid fa-rotate-left" />
+                                </button>
+                                <button
+                                  className="fs-play-btn"
+                                  onClick={togglePlayback}
+                                  title={
+                                    isPlaying ? "Pause (Space)" : "Play (Space)"
+                                  }
+                                  aria-label={isPlaying ? "Pause" : "Play"}
+                                >
+                                  <i
+                                    className={
+                                      isPlaying
+                                        ? "fa-solid fa-pause"
+                                        : "fa-solid fa-play"
+                                    }
+                                  />
+                                </button>
+                                <button
+                                  className="fs-btn-secondary"
+                                  onClick={() => skipBy(10)}
+                                  title="Forward 10s (→)"
+                                  aria-label="Forward 10 seconds"
+                                >
+                                  <i className="fa-solid fa-rotate-right" />
+                                </button>
+                                <button
+                                  className="fs-btn-step"
+                                  onClick={playNext}
+                                  title="Next track (N)"
+                                  aria-label="Next track"
+                                >
+                                  <i className="fa-solid fa-forward-step" />
+                                </button>
+                                <button
+                                  className={`fs-btn-secondary ${repeatMode !== "none" ? "control-active" : ""}`}
+                                  onClick={cycleRepeat}
+                                  title={`Repeat ${repeatMode}`}
+                                  aria-label={`Repeat ${repeatMode}`}
+                                >
+                                  <i className="fa-solid fa-repeat" />
+                                  {repeatMode === "one" && (
+                                    <small className="fs-repeat-badge">1</small>
+                                  )}
+                                </button>
+                              </div>
+
+                              <div className="fs-footer-row">
+                                <div className="fs-volume-wrap">
+                                  <button
+                                    className={`fs-vol-btn ${isMuted ? "muted" : ""}`}
+                                    onClick={toggleMute}
+                                    title={isMuted ? "Unmute (M)" : "Mute (M)"}
+                                  >
+                                    <i
+                                      className={
+                                        isMuted || volume === 0
+                                          ? "fa-solid fa-volume-xmark"
+                                          : volume < 0.4
+                                            ? "fa-solid fa-volume-low"
+                                            : "fa-solid fa-volume-high"
+                                      }
+                                    />
+                                  </button>
+                                  <input
+                                    type="range"
+                                    className="fs-volume-slider"
+                                    min="0"
+                                    max="1"
+                                    step="0.01"
+                                    value={isMuted ? 0 : volume}
+                                    onChange={handleVolume}
+                                    aria-label="Volume"
+                                  />
+                                  <span className="fs-vol-percent">
+                                    {Math.round((isMuted ? 0 : volume) * 100)}%
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="fs-speed-btn"
+                                  onClick={cyclePlaybackRate}
+                                  title="Playback speed"
+                                >
+                                  {playbackRate}x
+                                </button>
+                                {/* <span className="fs-device-badge fs-desktop-only">
+                                <i
+                                  className={
+                                    isLocalMode
+                                      ? "fa-solid fa-hard-drive"
+                                      : "fa-solid fa-cloud"
+                                  }
+                                />{" "}
+                                {isLocalMode
+                                  ? "Offline Local"
+                                  : "Hymnora Player"}
+                              </span> */}
+                              </div>
+
+                              <div
+                                className="fs-swipe-up-cue fs-mobile-only"
+                                onClick={() => setShowMobileQueue(true)}
+                                aria-label="Swipe up for queue"
+                              >
+                                <span
+                                  className="fs-swipe-chevrons"
+                                  aria-hidden="true"
+                                >
+                                  <i className="fa-solid fa-chevron-up" />
+                                  <i className="fa-solid fa-chevron-up" />
+                                </span>
+                                <span>Swipe up for queue</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div
+                            className={`fs-queue-panel ${showMobileQueue ? "mobile-queue-open" : "fs-desktop-only"}`}
+                            onTouchStart={(e) => {
+                              e.stopPropagation();
+                              captureTouchStart(e);
+                            }}
+                            onTouchEnd={(e) => {
+                              e.stopPropagation();
+                              const delta = readTouchDelta(e);
+                              if (
+                                delta &&
+                                delta.dy > 70 &&
+                                Math.abs(delta.dy) > Math.abs(delta.dx) * 1.3
+                              ) {
+                                setShowMobileQueue(false);
+                              }
+                            }}
+                          >
+                            <div className="fs-queue-drag-handle fs-mobile-only" />
+                            <div className="fs-queue-header">
+                              <span>
+                                <i className="fa-solid fa-list-ul" /> Queue ·{" "}
+                                {viewTitle}
+                              </span>
+                              <div className="fs-queue-header-right">
+                                <small>
+                                  {
+                                    (visibleTracks.length > 0
+                                      ? visibleTracks
+                                      : tracks
+                                    ).length
+                                  }{" "}
+                                  songs
+                                </small>
+                                <button
+                                  type="button"
+                                  className="fs-queue-close-btn fs-mobile-only"
+                                  onClick={() => setShowMobileQueue(false)}
+                                  aria-label="Close queue"
+                                  title="Close queue"
+                                >
+                                  <i className="fa-solid fa-xmark" />
+                                </button>
+                              </div>
+                            </div>
+                            <div
+                              className="fs-queue-list"
+                              onTouchStart={(e) => e.stopPropagation()}
+                              onTouchEnd={(e) => e.stopPropagation()}
+                            >
+                              {(() => {
+                                const queueSource =
+                                  visibleTracks.length > 0
+                                    ? visibleTracks
+                                    : tracks;
+                                const activeIdx = current
+                                  ? queueSource.findIndex(
+                                      (t) =>
+                                        t.providerFileId ===
+                                        current.providerFileId,
+                                    )
+                                  : 0;
+                                const sliceStart =
+                                  queueSource.length > 200 && activeIdx > 30
+                                    ? activeIdx - 20
+                                    : 0;
+                                return queueSource
+                                  .slice(sliceStart, sliceStart + 200)
+                                  .map((item, offset) => {
+                                    const qIdx = sliceStart + offset;
+                                    const active =
+                                      current?.providerFileId ===
+                                      item.providerFileId;
+                                    const { title, ext } = splitSongNameAndExt(
+                                      item.name,
+                                    );
+                                    return (
+                                      <button
+                                        type="button"
+                                        key={item.providerFileId}
+                                        className={`fs-queue-item${active ? " active" : ""}`}
+                                        onClick={() => {
+                                          void playTrack(item);
+                                          setShowMobileQueue(false);
+                                        }}
+                                      >
+                                        <span className="fs-queue-idx">
+                                          {active && isPlaying ? (
+                                            <span className="equalizer">
+                                              <i />
+                                              <i />
+                                              <i />
+                                            </span>
+                                          ) : (
+                                            String(qIdx + 1).padStart(2, "0")
+                                          )}
+                                        </span>
+                                        <span className="fs-queue-name">
+                                          <strong>{title}</strong>
+                                          {item.folderPath && (
+                                            <small>{item.folderPath}</small>
+                                          )}
+                                        </span>
+                                        {ext && (
+                                          <span className="track-ext-badge fs-ext-badge">
+                                            {ext}
+                                          </span>
+                                        )}
+                                        {active && (
+                                          <span className="fs-queue-playing">
+                                            Playing
+                                          </span>
+                                        )}
+                                      </button>
+                                    );
+                                  });
+                              })()}
+                            </div>
+                            <div className="fs-shortcuts-hint fs-desktop-only">
+                              <span>Space: Play/Pause</span>
+                              <span>←/→: ±10s</span>
+                              <span>↑/↓: Vol</span>
+                              <span>N/P: Next/Prev</span>
+                              <span>M: Mute</span>
+                              <span>Esc: Close</span>
+                            </div>
+                          </div>
+                        </main>
+                      </div>
+                    </div>
+                  )}
+                </>
+                <audio
+                  crossOrigin={
+                    (current && getTrackLocalSession(current)) ||
+                    activeAudioUrlRef.current
+                      ? undefined
+                      : "anonymous"
+                  }
+                  ref={audioRef}
+                  preload="metadata"
+                  onError={handleAudioError}
+                  onEnded={playNext}
+                  onPlay={() => setIsPlaying(true)}
+                  onPause={() => setIsPlaying(false)}
+                  onTimeUpdate={(event) => {
+                    const nextTime = event.currentTarget.currentTime;
+                    setCurrentTime(
+                      Number.isFinite(nextTime) && nextTime >= 0 ? nextTime : 0,
+                    );
+                  }}
+                  onLoadedMetadata={(event) => {
+                    const nextDuration = event.currentTarget.duration;
+                    setDuration(
+                      Number.isFinite(nextDuration) && nextDuration > 0
+                        ? nextDuration
+                        : 0,
+                    );
+                    if (pendingSeekRef.current !== null) {
+                      event.currentTarget.currentTime = pendingSeekRef.current;
+                      pendingSeekRef.current = null;
+                    }
+                  }}
+                  onDurationChange={(event) => {
+                    const nextDuration = event.currentTarget.duration;
+                    setDuration(
+                      Number.isFinite(nextDuration) && nextDuration > 0
+                        ? nextDuration
+                        : 0,
+                    );
+                  }}
+                />
+
+                {/* ── New Playlist Modal ─────────────────────────────────────────────── */}
+                {showPlaylistModal && (
+                  <div
+                    className="modal-backdrop"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="modal-title"
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setShowPlaylistModal(false);
+                    }}
+                    onClick={(e) => {
+                      if (e.target === e.currentTarget)
+                        setShowPlaylistModal(false);
+                    }}
+                  >
+                    <div className="modal">
+                      <div className="modal-header">
+                        <h3 id="modal-title">New playlist</h3>
+                        <button
+                          className="modal-close"
+                          onClick={() => setShowPlaylistModal(false)}
+                          aria-label="Close"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                      <form
+                        className="modal-body"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          confirmCreatePlaylist();
+                        }}
+                      >
+                        <label htmlFor="playlist-name-input">
+                          Playlist name
+                        </label>
+                        <input
+                          id="playlist-name-input"
+                          className="modal-input"
+                          autoFocus
+                          placeholder="e.g. Late night vibes"
+                          value={newPlaylistName}
+                          onChange={(e) => setNewPlaylistName(e.target.value)}
+                          maxLength={80}
+                        />
+                        {modalPendingTrack && (
+                          <p
+                            style={{
+                              margin: 0,
+                              color: "#8d9188",
+                              fontSize: 12,
+                            }}
+                          >
+                            <i
+                              className="fa-solid fa-music"
+                              style={{ marginRight: 6, color: "#d8f36a" }}
+                            />
+                            {trackTitleWithoutExt(modalPendingTrack.name)} will
+                            be added automatically.
+                          </p>
+                        )}
+                        <div className="modal-actions">
+                          <button
+                            type="button"
+                            className="modal-btn-cancel"
+                            onClick={() => setShowPlaylistModal(false)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            className="modal-btn-create"
+                            disabled={!newPlaylistName.trim()}
+                          >
+                            Create playlist
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+                  </div>
+                )}
+                {/* ── Add Folder / Path Modal ──────────────────────────────────────── */}
+                {showAddSourceModal && (
+                  <div
+                    className="modal-backdrop"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="add-source-modal-title"
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setShowAddSourceModal(false);
+                    }}
+                    onClick={(e) => {
+                      if (e.target === e.currentTarget)
+                        setShowAddSourceModal(false);
+                    }}
+                  >
+                    <div className="modal source-modal">
+                      <div className="modal-header">
+                        <h3 id="add-source-modal-title">Folders &amp; paths</h3>
+                        <button
+                          type="button"
+                          className="modal-close"
+                          onClick={() => setShowAddSourceModal(false)}
+                          aria-label="Close"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                      <div className="modal-body source-modal-body">
+                        {loadedSources.length > 0 && (
+                          <div className="source-modal-section">
+                            <label>
+                              Connected folders ({loadedSources.length})
+                            </label>
+                            <ul className="loaded-source-list">
+                              {loadedSources.map((src) => (
+                                <li className="loaded-source-row" key={src.id}>
+                                  <span
+                                    className="loaded-source-icon"
+                                    aria-hidden="true"
+                                  >
+                                    <i
+                                      className={
+                                        src.kind === "local"
+                                          ? "fa-solid fa-hard-drive"
+                                          : "fa-solid fa-folder-open"
+                                      }
+                                    />
+                                  </span>
+                                  <span className="loaded-source-info">
+                                    <strong>{src.label}</strong>
+                                    <small>
+                                      {src.kind === "local"
+                                        ? "Offline local"
+                                        : src.key}{" "}
+                                      · {src.trackCount} songs
+                                    </small>
+                                  </span>
+                                  {loadedSources.length > 1 && (
+                                    <button
+                                      type="button"
+                                      className="local-saved-remove"
+                                      title={`Remove ${src.label}`}
+                                      aria-label={`Remove ${src.label} from active library`}
+                                      onClick={() =>
+                                        handleRemoveLoadedSource(src.id)
+                                      }
+                                    >
+                                      <i
+                                        className="fa-solid fa-xmark"
+                                        aria-hidden="true"
+                                      />
+                                    </button>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        <div className="source-modal-section">
+                          <label>Add offline folder from device</label>
+                          <div className="local-connect-actions">
+                            <button
+                              type="button"
+                              className="local-folder-btn"
+                              disabled={isLoadingLocal || isAddingSource}
+                              onClick={() => void handlePickLocalFolder(true)}
+                            >
+                              <i
+                                aria-hidden="true"
+                                className={
+                                  isLoadingLocal
+                                    ? "fa-solid fa-spinner fa-spin"
+                                    : "fa-solid fa-folder-plus"
+                                }
+                              />
+                              {isLoadingLocal
+                                ? "Scanning folder…"
+                                : "Add local folder"}
+                            </button>
+                            <button
+                              type="button"
+                              className="local-files-btn"
+                              disabled={isLoadingLocal || isAddingSource}
+                              onClick={() => {
+                                localPickAppendRef.current = true;
+                                filesInputRef.current?.click();
+                              }}
+                            >
+                              <i
+                                className="fa-solid fa-file-audio"
+                                aria-hidden="true"
+                              />{" "}
+                              Add audio files
+                            </button>
+                          </div>
+                        </div>
+
+                        <form
+                          className="source-modal-section"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void addMultipleSourceInputs(
+                              insidePathInput,
+                              true,
+                            ).then((ok) => {
+                              if (ok) {
+                                setInsidePathInput("");
+                                setShowAddSourceModal(false);
+                              }
+                            });
+                          }}
+                        >
+                          <label htmlFor="inside-source-path">
+                            Provide folder path(s) or cloud link(s)
+                          </label>
+                          <textarea
+                            id="inside-source-path"
+                            className="modal-input modal-textarea"
+                            rows={3}
+                            value={insidePathInput}
+                            onChange={(e) => setInsidePathInput(e.target.value)}
+                            placeholder={
+                              "D:\\Music\\Rock\nE:\\Podcasts\n/home/user/Music or Drive / OneDrive / Mega link"
+                            }
+                            spellCheck={false}
+                          />
+                          <p className="input-hint">
+                            Enter one local path or cloud link per line to add
+                            multiple folders at once.
+                          </p>
+                          {addSourceError && (
+                            <p
+                              className="error-message"
+                              role="alert"
+                              aria-live="polite"
+                            >
+                              <i
+                                className="fa-solid fa-circle-exclamation"
+                                aria-hidden="true"
+                              />{" "}
+                              <span>{addSourceError}</span>
+                            </p>
+                          )}
+                          {authRequired && (
+                            <div className="google-auth-panel">
+                              <div>
+                                <strong>This Drive folder is private</strong>
+                                <span>
+                                  Sign in with Google to grant Hymnora access.
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                className="google-button"
+                                onClick={() => void signInWithGoogle()}
+                              >
+                                <span className="google-g" aria-hidden="true">
+                                  G
+                                </span>{" "}
+                                Sign in with Google
+                              </button>
+                            </div>
+                          )}
+                          <div className="modal-actions source-modal-actions">
+                            <button
+                              type="button"
+                              className="modal-btn-cancel"
+                              disabled={
+                                isAddingSource || !insidePathInput.trim()
+                              }
+                              onClick={() => {
+                                void addMultipleSourceInputs(
+                                  insidePathInput,
+                                  false,
+                                ).then((ok) => {
+                                  if (ok) {
+                                    setInsidePathInput("");
+                                    setShowAddSourceModal(false);
+                                  }
+                                });
+                              }}
+                            >
+                              Replace library
+                            </button>
+                            <button
+                              type="submit"
+                              className="modal-btn-create"
+                              disabled={
+                                isAddingSource || !insidePathInput.trim()
+                              }
+                            >
+                              {isAddingSource ? "Adding…" : "Add to library"}
+                            </button>
+                          </div>
+                        </form>
+
+                        {(savedLocalLibraries.length > 0 ||
+                          connectionHistory.length > 0) && (
+                          <div className="source-modal-section">
+                            <label>Quick add saved &amp; recent</label>
+                            <div className="source-quick-chips">
+                              {savedLocalLibraries.map((lib) => {
+                                const alreadyLoaded = loadedSources.some(
+                                  (s) => s.id === lib.id,
+                                );
+                                return (
+                                  <button
+                                    type="button"
+                                    key={lib.id}
+                                    className={`subfolder-chip${alreadyLoaded ? " loaded" : ""}`}
+                                    disabled={
+                                      alreadyLoaded ||
+                                      isLoadingLocal ||
+                                      isAddingSource
+                                    }
+                                    onClick={() =>
+                                      void handleReopenSavedLocal(
+                                        lib.id,
+                                        true,
+                                        true,
+                                      )
+                                    }
+                                  >
+                                    <i
+                                      className="fa-solid fa-folder"
+                                      aria-hidden="true"
+                                    />
+                                    {lib.label}
+                                    <span>
+                                      {alreadyLoaded
+                                        ? "Loaded"
+                                        : `+ ${lib.trackCount}`}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                              {connectionHistory.map((conn) => {
+                                const alreadyLoaded = loadedSources.some(
+                                  (s) => s.key === conn.url,
+                                );
+                                return (
+                                  <button
+                                    type="button"
+                                    key={conn.url}
+                                    className={`subfolder-chip${alreadyLoaded ? " loaded" : ""}`}
+                                    disabled={
+                                      alreadyLoaded ||
+                                      isLoadingLocal ||
+                                      isAddingSource
+                                    }
+                                    onClick={() => {
+                                      setIsAddingSource(true);
+                                      void addSource({
+                                        url: conn.url,
+                                        shareUrl: conn.url,
+                                        append: true,
+                                      }).finally(() =>
+                                        setIsAddingSource(false),
+                                      );
+                                    }}
+                                  >
+                                    <i
+                                      className="fa-solid fa-link"
+                                      aria-hidden="true"
+                                    />
+                                    {deriveSourceLabel(conn.url)}
+                                    <span>
+                                      {alreadyLoaded ? "Loaded" : "+ Add"}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+          }
+        />
+        <Route
+          path="*"
+          element={<Navigate to={sourceId ? "/player" : "/login"} replace />}
+        />
+      </Routes>
+    </>
+  );
+}

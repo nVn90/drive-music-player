@@ -1,0 +1,143 @@
+import "dotenv/config";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import express from "express";
+import cors from "cors";
+import compression from "compression";
+import helmet from "helmet";
+import morgan from "morgan";
+import { router as sourcesRouter } from "./routes/sources.js";
+import { router as streamRouter } from "./routes/stream.js";
+import { router as authRouter } from "./routes/auth.js";
+import { router as metadataRouter } from "./routes/metadata.js";
+import { listProviderIds } from "./providers/index.js";
+import { mountStaticSPA } from "./middleware/static.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const IS_PROD = process.env.NODE_ENV === "production";
+
+const app = express();
+
+// ── Security headers ──────────────────────────────────────────────────────────
+// helmet() sets sensible defaults (X-Frame-Options, HSTS, X-Content-Type, etc.).
+// CSP is tuned to allow the Google Drive Picker, audio blob: URLs, FA/Google Fonts.
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'", "https://apis.google.com"],
+        frameSrc: ["https://drive.google.com", "https://docs.google.com"],
+        mediaSrc: ["'self'", "blob:"],
+        connectSrc: [
+          "'self'",
+          "blob:",
+          "https://www.googleapis.com",
+          "https://accounts.google.com",
+        ],
+        imgSrc: ["'self'", "data:", "blob:", "https:"],
+        styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+        fontSrc: ["'self'", "data:", "https://fonts.gstatic.com"],
+        workerSrc: ["'self'", "blob:"],
+      },
+    },
+  }),
+);
+
+// ── Compression ───────────────────────────────────────────────────────────────
+// Gzip API JSON and static text assets. Skip audio streams — they're already
+// binary and compressing them wastes CPU without saving bandwidth.
+app.use(
+  compression({
+    filter: (req, res) => {
+      if (req.path.includes("/stream/")) return false;
+      return compression.filter(req, res);
+    },
+  }),
+);
+
+// ── Request logging ───────────────────────────────────────────────────────────
+// 'combined' in production (Apache-style, good for log aggregators).
+// 'dev' in development (coloured, concise).
+app.use(morgan(IS_PROD ? "combined" : "dev"));
+
+// ── CORS ──────────────────────────────────────────────────────────────────────
+// In production the server serves the SPA itself — same-origin requests need
+// no CORS headers. Enable CORS only in development (Vite on :5173 → API on :4000)
+// or when CLIENT_URL is explicitly provided (e.g. separate staging domain).
+const CLIENT_URL = process.env.CLIENT_URL;
+if (!IS_PROD || CLIENT_URL) {
+  app.use(
+    cors({
+      origin: CLIENT_URL ?? "http://localhost:5173",
+      methods: ["GET", "POST", "OPTIONS"],
+      allowedHeaders: ["Content-Type", "Range"],
+      exposedHeaders: [
+        "Content-Length",
+        "Content-Range",
+        "Accept-Ranges",
+        "Content-Type",
+      ],
+    }),
+  );
+}
+
+app.use(express.json());
+
+// ── Liveness / health check ───────────────────────────────────────────────────
+app.get("/healthz", (_req, res) => res.json({ status: "ok" }));
+
+// ── API routes ────────────────────────────────────────────────────────────────
+app.get("/api/providers", (_req, res) =>
+  res.json({ providers: listProviderIds() }),
+);
+app.use("/api/auth", authRouter);
+app.use("/api/sources", sourcesRouter);
+app.use("/api/sources", metadataRouter);
+app.use("/api/sources", streamRouter); // nested: /api/sources/:id/stream/:trackId
+
+// ── Static SPA ────────────────────────────────────────────────────────────────
+// In production the server owns the frontend. Vite outputs to server/public/,
+// so __dirname/../public resolves correctly from both src/ (tsx) and dist/ (node).
+if (IS_PROD) {
+  const publicDir = path.resolve(__dirname, "..", "public");
+  mountStaticSPA(app, publicDir);
+}
+
+// ── Server start ──────────────────────────────────────────────────────────────
+// Default port 3000 (production single-server). Dev keeps 4000 so the Vite
+// proxy config doesn't need to change.
+const port = Number(process.env.PORT ?? (IS_PROD ? 3000 : 4000));
+const httpServer = app.listen(port, () =>
+  console.log(
+    `[drive-music-player] listening on :${port}  NODE_ENV=${process.env.NODE_ENV ?? "development"}`,
+  ),
+);
+
+// ── Graceful shutdown ─────────────────────────────────────────────────────────
+// Docker / PM2 send SIGTERM. Stop accepting new connections and let in-flight
+// streaming requests drain. Force-exit after 30 s if they haven't.
+function shutdown(signal: string): void {
+  console.log(`Received ${signal}. Shutting down gracefully…`);
+  httpServer.close(() => {
+    console.log("HTTP server closed. Exiting.");
+    process.exit(0);
+  });
+  // Node ≥ 18.2 — tear down keep-alive connections so close() resolves promptly.
+  if (
+    typeof (
+      httpServer as typeof httpServer & { closeAllConnections?: () => void }
+    ).closeAllConnections === "function"
+  ) {
+    (
+      httpServer as typeof httpServer & { closeAllConnections: () => void }
+    ).closeAllConnections();
+  }
+  setTimeout(() => {
+    console.error("Graceful shutdown timed out. Forcing exit.");
+    process.exit(1);
+  }, 30_000).unref();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

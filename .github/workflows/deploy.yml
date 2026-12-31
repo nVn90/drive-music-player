@@ -1,0 +1,112 @@
+name: Deploy
+
+on:
+  # Trigger manually from the GitHub Actions UI
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy (e.g. sha-abc1234 or latest)"
+        required: true
+        default: latest
+      environment:
+        description: "Target environment"
+        required: true
+        default: production
+        type: choice
+        options: [production, staging]
+
+  # Also trigger automatically on semver tags (e.g. v1.2.3)
+  push:
+    tags:
+      - "v*"
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment || 'production' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'production' }}
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine image tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            # Strip 'refs/tags/' prefix from the git tag
+            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ── SSH deploy to a Linux host ──────────────────────────────────────────
+      # Prerequisites (set these in GitHub → Settings → Environments → Secrets):
+      #   DEPLOY_HOST   — IP or hostname of the server
+      #   DEPLOY_USER   — SSH user (must have docker access)
+      #   DEPLOY_KEY    — Private SSH key (add the public key to ~/.ssh/authorized_keys on host)
+      #   GHCR_TOKEN    — A PAT with read:packages scope (or reuse GITHUB_TOKEN for same-org)
+      #
+      # The step below:
+      #   1. Copies the production docker-compose.yml to the host
+      #   2. Pulls the new images
+      #   3. Recreates containers with zero-downtime (--no-deps avoids restarting healthy deps)
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          envs: IMAGE_PREFIX,REGISTRY
+          script: |
+            set -euo pipefail
+
+            APP_DIR="$HOME/drive-music-player"
+            mkdir -p "$APP_DIR"
+
+            # Pull the latest compose file directly from the repo
+            curl -fsSL \
+              "https://raw.githubusercontent.com/${{ github.repository }}/main/docker-compose.yml" \
+              -o "$APP_DIR/docker-compose.yml"
+
+            # Log in to the registry so we can pull private images
+            echo "${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}" \
+              | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+            # Export variables that docker-compose.yml reads
+            export IMAGE_TAG="${{ steps.tag.outputs.tag }}"
+            export GITHUB_REPOSITORY="${{ github.repository }}"
+
+            # Pull new images then recreate only the changed containers
+            docker compose -f "$APP_DIR/docker-compose.yml" pull
+            docker compose -f "$APP_DIR/docker-compose.yml" up -d --remove-orphans
+
+            # Quick health check
+            sleep 5
+            docker compose -f "$APP_DIR/docker-compose.yml" ps
+            echo "Deploy complete — tag $IMAGE_TAG"
+
+      # ── Alternative deploy targets ──────────────────────────────────────────
+      # Uncomment and fill in the relevant block instead of the SSH step above.
+      #
+      # ── Fly.io ──────────────────────────────────────────────────────────────
+      # - uses: superfly/flyctl-actions/setup-flyctl@master
+      # - run: |
+      #     flyctl deploy --image "$IMAGE_PREFIX/server:${{ steps.tag.outputs.tag }}" --app your-server-app
+      #     flyctl deploy --image "$IMAGE_PREFIX/client:${{ steps.tag.outputs.tag }}" --app your-client-app
+      #   env:
+      #     FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      #
+      # ── Railway ─────────────────────────────────────────────────────────────
+      # - run: |
+      #     curl -fsSL https://railway.app/install.sh | sh
+      #     railway up --service server --image "$IMAGE_PREFIX/server:${{ steps.tag.outputs.tag }}"
+      #   env:
+      #     RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}

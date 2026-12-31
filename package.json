@@ -1,0 +1,21 @@
+{
+  "name": "drive-music-player",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Root workspace for Drive Music Player",
+  "scripts": {
+    "dev": "npm run dev --workspaces",
+    "build": "npm run build --workspace=drive-music-player-client && npm run build --workspace=drive-music-player-server",
+    "start": "pm2 start ecosystem.config.cjs",
+    "stop": "pm2 stop drive-music-player",
+    "logs": "pm2 logs drive-music-player",
+    "restart": "pm2 restart drive-music-player"
+  },
+  "workspaces": [
+    "client",
+    "server"
+  ],
+  "devDependencies": {
+    "pm2": "^5.3.1"
+  }
+}

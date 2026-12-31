@@ -1,0 +1,75 @@
+# Production Docker Compose — compatible with Hostinger Docker Manager.
+# Uses a prebuilt GHCR image (no `build:` section) and an inline Caddy config
+# (no mounted host files required) so this YAML can be pasted directly into
+# Hostinger Docker Manager.
+#
+# Set secrets (GOOGLE_*, optional MS_*) in Hostinger Docker Manager's
+# Environment section — never commit real values here.
+
+services:
+  server:
+    image: ghcr.io/${GITHUB_REPOSITORY:-owner/drive-music-player}/server:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    expose:
+      - "3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      CLIENT_URL: ${CLIENT_URL:-https://music.scorpionshadow.io}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-https://music.scorpionshadow.io/api/auth/google/callback}
+      MS_TENANT_ID: ${MS_TENANT_ID:-}
+      MS_CLIENT_ID: ${MS_CLIENT_ID:-}
+      MS_CLIENT_SECRET: ${MS_CLIENT_SECRET:-}
+      AUDIO_CACHE_DIR: /app/server/.cache/audio
+      AUDIO_CACHE_MAX_MB: ${AUDIO_CACHE_MAX_MB:-500}
+    volumes:
+      - audio_cache:/app/server/.cache
+    networks:
+      - app_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-music.scorpionshadow.io}
+    command:
+      - sh
+      - -c
+      - |
+        printf '%s\n' \
+          "$${APP_DOMAIN} {" \
+          "  reverse_proxy server:3000 {" \
+          "    flush_interval -1" \
+          "  }" \
+          "}" > /tmp/Caddyfile
+        exec caddy run --config /tmp/Caddyfile --adapter caddyfile
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - app_net
+
+volumes:
+  audio_cache:
+  caddy_data:
+  caddy_config:
+
+networks:
+  app_net:
+    driver: bridge

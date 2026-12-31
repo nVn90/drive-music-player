@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "Hymnora",
+  "short_name": "Hymnora",
+  "description": "Your Music. Your Universe. Play your offline local music libraries, Google Drive, and cloud providers in lossless quality.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#11110f",
+  "theme_color": "#11110f",
+  "categories": ["music", "entertainment"],
+  "icons": [
+    {
+      "src": "/hymnora-favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/hymnora-favicon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/hymnora-favicon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
