@@ -33,7 +33,10 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install workspace deps
-        run: npm ci
+        # Use `npm install` (not `npm ci`) because the lockfile was generated on
+        # Windows and omits Linux optional binaries (@typescript/typescript-linux-x64,
+        # @esbuild/linux-x64, @rollup/rollup-linux-x64-gnu).
+        run: npm install --no-audit --no-fund
 
       # ── Client ────────────────────────────────────────────────────────────────
       - name: Typecheck & build client
