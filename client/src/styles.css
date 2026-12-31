@@ -778,6 +778,9 @@ p {
   right: 0;
   overflow: hidden;
 }
+.track-row.virtual-row.is-menu-open {
+  overflow: visible;
+}
 .track-row[draggable="true"] {
   cursor: grab;
 }

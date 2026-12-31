@@ -4818,7 +4818,7 @@ export default function Player() {
                                         index * rowHeight - listScrollTop < 180;
                                       return (
                                         <div
-                                          className={`track-row virtual-row ${isCurrent ? "is-current" : ""} ${isDragging ? "is-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""} ${trackReorderMode ? "reorder-active" : ""}`}
+                                          className={`track-row virtual-row ${isCurrent ? "is-current" : ""} ${isDragging ? "is-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""} ${trackReorderMode ? "reorder-active" : ""} ${popoverOpen ? "is-menu-open" : ""}`}
                                           key={track.providerFileId}
                                           data-track-id={track.providerFileId}
                                           style={{
