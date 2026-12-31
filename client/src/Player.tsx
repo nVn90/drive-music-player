@@ -32,6 +32,8 @@ const API_BASE: string =
 const CONNECTION_HISTORY_KEY = "cloudsound.connection-history";
 const MAX_CONNECTIONS = 5;
 const PENDING_AUTH_LINK_KEY = "cloudsound.pending-auth-link";
+const PENDING_AUTH_APPEND_KEY = "cloudsound.pending-auth-append";
+const ALL_DRIVE_SENTINEL = "drive://all";
 const LIKED_TRACKS_KEY = "cloudsound.liked-tracks";
 const PLAYLISTS_KEY = "cloudsound.playlists";
 const TRACK_ORDERS_KEY = "cloudsound.track-orders";
@@ -494,6 +496,15 @@ export default function Player() {
   const [sourceAuthenticated, setSourceAuthenticated] = useState(false);
   const [authFolderId, setAuthFolderId] = useState("");
   const [pendingAuthLink, setPendingAuthLink] = useState("");
+  const [driveSheetMode, setDriveSheetMode] = useState<
+    "closed" | "choose" | "link"
+  >("closed");
+  const [driveSheetLink, setDriveSheetLink] = useState("");
+  const [driveSheetAppend, setDriveSheetAppend] = useState(false);
+  const [driveSheetError, setDriveSheetError] = useState<string | null>(null);
+  const [showOtherProviders, setShowOtherProviders] = useState(false);
+  const [isScanningDrive, setIsScanningDrive] = useState(false);
+  const [isResyncing, setIsResyncing] = useState(false);
   const [connectionHistory, setConnectionHistory] = useState<Connection[]>(
     () => {
       try {
@@ -1086,6 +1097,7 @@ export default function Player() {
   function deriveSourceLabel(rawInput: string): string {
     const cleaned = rawInput.trim().replace(/^["']|["']$/g, "");
     if (!cleaned) return "Library";
+    if (cleaned === ALL_DRIVE_SENTINEL) return "Google Drive";
     if (/drive\.google\.com/i.test(cleaned)) return "Google Drive";
     if (/1drv\.ms|onedrive\.live\.com|sharepoint\.com/i.test(cleaned)) {
       return "OneDrive";
@@ -1534,8 +1546,19 @@ export default function Player() {
       if (!tracksRes.ok)
         throw new Error(tracksData.error ?? "Failed to load tracks");
       const rawTracks = tracksData.tracks ?? [];
-      const connectedSourceKey = payload.url ?? payload.shareUrl ?? "";
+      const connectedSourceKey = payload.url ?? payload.shareUrl ?? payload.folderId ?? "";
       const label = deriveSourceLabel(connectedSourceKey);
+      if (
+        rawTracks.length === 0 &&
+        connectedSourceKey === ALL_DRIVE_SENTINEL
+      ) {
+        const msg =
+          "No supported audio files were found in your Google Drive. You can try connecting a shared folder link instead.";
+        if (append) setAddSourceError(msg);
+        else setError(msg);
+        setDriveSheetError(msg);
+        return false;
+      }
       const taggedTracks: Track[] = rawTracks.map((t) => ({
         ...t,
         remoteFileId: t.providerFileId,
@@ -1577,17 +1600,19 @@ export default function Player() {
         syncSavedTrackOrder(nextTracks, sourceKey || connectedSourceKey);
       }
 
-      rememberConnection(payload.url ?? payload.shareUrl);
+      rememberConnection(payload.url ?? payload.shareUrl ?? payload.folderId);
       if (payload.refreshToken) {
         localStorage.setItem(REFRESH_TOKEN_KEY, payload.refreshToken);
       }
       setSourceAuthenticated(Boolean(payload.refreshToken));
       setAuthRequired(false);
+      setDriveSheetMode("closed");
+      setDriveSheetError(null);
       return true;
     } catch (err: unknown) {
       const error = err as Error & { code?: string; folderId?: string };
       if (error.code === "NEEDS_AUTH") {
-        const link = payload.url ?? payload.shareUrl ?? "";
+        const link = payload.url ?? payload.shareUrl ?? payload.folderId ?? "";
         setPendingAuthLink(link);
         setAuthFolderId(error.folderId ?? link);
         setAuthRequired(true);
@@ -1598,6 +1623,7 @@ export default function Player() {
         : error.message;
       if (append) setAddSourceError(message);
       else setError(message);
+      if (driveSheetMode !== "closed") setDriveSheetError(message);
       return false;
     }
   }
@@ -1651,12 +1677,16 @@ export default function Player() {
     }
 
     const link = sessionStorage.getItem(PENDING_AUTH_LINK_KEY);
+    const shouldAppend =
+      sessionStorage.getItem(PENDING_AUTH_APPEND_KEY) === "1";
     if (!link) {
       setError(
-        "The Google sign-in link expired. Please connect your folder again.",
+        "The Google sign-in session expired. Please connect your Google Drive again.",
       );
       return;
     }
+    setIsScanningDrive(true);
+    setError(null);
     fetch(
       `${API_BASE}/auth/google/session?state=${encodeURIComponent(authState)}`,
     )
@@ -1671,8 +1701,9 @@ export default function Player() {
         if (!res.ok) throw new Error(data.error ?? "Session error");
         return data;
       })
-      .then(({ refreshToken, name, email, picture }) => {
+      .then(async ({ refreshToken, name, email, picture }) => {
         sessionStorage.removeItem(PENDING_AUTH_LINK_KEY);
+        sessionStorage.removeItem(PENDING_AUTH_APPEND_KEY);
         if (refreshToken) {
           localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
         }
@@ -1681,14 +1712,20 @@ export default function Player() {
           localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(profile));
           setUserProfile(profile);
         }
-        void addSource({
-          url: link,
-          shareUrl: link,
+        await addSource({
+          url: link === ALL_DRIVE_SENTINEL ? undefined : link,
+          shareUrl: link === ALL_DRIVE_SENTINEL ? undefined : link,
           folderId: link,
           refreshToken,
+          append: shouldAppend,
         });
       })
-      .catch((err: Error) => setError(err.message));
+      .catch((err: Error) => {
+        setError(err.message);
+      })
+      .finally(() => {
+        setIsScanningDrive(false);
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -2551,6 +2588,20 @@ export default function Player() {
   }
 
   function reconnect(link: string): void {
+    if (link === ALL_DRIVE_SENTINEL) {
+      const savedRefreshToken =
+        localStorage.getItem(REFRESH_TOKEN_KEY) ?? undefined;
+      if (!savedRefreshToken) {
+        void signInWithGoogle(ALL_DRIVE_SENTINEL, false);
+        return;
+      }
+      setIsScanningDrive(true);
+      void addSource({
+        folderId: ALL_DRIVE_SENTINEL,
+        refreshToken: savedRefreshToken,
+      }).finally(() => setIsScanningDrive(false));
+      return;
+    }
     setLinkInput(link);
     void addSource({ url: link, shareUrl: link });
   }
@@ -2590,21 +2641,81 @@ export default function Player() {
     }
   }
 
-  async function signInWithGoogle(): Promise<void> {
-    setError(null);
-    sessionStorage.setItem(PENDING_AUTH_LINK_KEY, pendingAuthLink || linkInput);
-    const res = await fetch(
-      `${API_BASE}/auth/google/start?folderId=${encodeURIComponent(authFolderId || pendingAuthLink || linkInput)}`,
-    );
-    const data = (await res.json()) as {
-      authorizationUrl?: string;
-      error?: string;
-    };
-    if (!res.ok) {
-      setError(data.error ?? "Failed to start sign-in");
-      return;
+  function openGoogleDriveSheet(append = false): void {
+    setDriveSheetAppend(append);
+    setDriveSheetError(null);
+    setDriveSheetLink("");
+    setAuthRequired(false);
+    setDriveSheetMode("choose");
+  }
+
+  async function handleResyncDrive(): Promise<void> {
+    if (!sourceId || isResyncing) return;
+    setIsResyncing(true);
+    setLocalNotice("Syncing Google Drive…");
+    try {
+      const res = await fetch(`${API_BASE}/sources/${sourceId}/resync`, {
+        method: "POST",
+      });
+      const data = (await res.json()) as { trackCount?: number; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "Sync failed");
+      const tracksRes = await fetch(`${API_BASE}/sources/${sourceId}/tracks`);
+      const tracksData = (await tracksRes.json()) as { tracks?: Track[] };
+      if (tracksRes.ok && tracksData.tracks) {
+        const label = deriveSourceLabel(sourceKey || ALL_DRIVE_SENTINEL);
+        const taggedTracks: Track[] = tracksData.tracks.map((t) => ({
+          ...t,
+          remoteFileId: t.providerFileId,
+          trackSourceId: sourceId,
+        }));
+        const entry: LoadedSourceEntry = {
+          id: sourceId,
+          kind: "remote",
+          label,
+          key: sourceKey || sourceId,
+          trackCount: taggedTracks.length,
+        };
+        const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
+        syncSavedTrackOrder(nextTracks, sourceKey || ALL_DRIVE_SENTINEL);
+        setLocalNotice(`Synced ${taggedTracks.length} songs from Google Drive.`);
+      }
+    } catch (err) {
+      setLocalNotice((err as Error).message || "Could not sync Google Drive.");
+    } finally {
+      setIsResyncing(false);
     }
-    window.location.assign(data.authorizationUrl ?? "");
+  }
+
+  async function signInWithGoogle(
+    explicitTarget?: string,
+    append = false,
+  ): Promise<void> {
+    setError(null);
+    setDriveSheetError(null);
+    const target =
+      explicitTarget || authFolderId || pendingAuthLink || linkInput;
+    sessionStorage.setItem(PENDING_AUTH_LINK_KEY, target);
+    sessionStorage.setItem(PENDING_AUTH_APPEND_KEY, append ? "1" : "0");
+    try {
+      const res = await fetch(
+        `${API_BASE}/auth/google/start?folderId=${encodeURIComponent(target)}`,
+      );
+      const data = (await res.json()) as {
+        authorizationUrl?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        const msg = data.error ?? "Failed to start sign-in";
+        setError(msg);
+        setDriveSheetError(msg);
+        return;
+      }
+      window.location.assign(data.authorizationUrl ?? "");
+    } catch (err) {
+      const msg = (err as Error).message || "Failed to start sign-in";
+      setError(msg);
+      setDriveSheetError(msg);
+    }
   }
 
   function getGreeting() {
@@ -2875,64 +2986,113 @@ export default function Player() {
                     </section>
 
                     <div className="connect-divider" aria-hidden="true">
-                      <span>or enter path / cloud link</span>
+                      <span>or stream from cloud</span>
                     </div>
 
-                    <form
-                      className="connect-form"
-                      noValidate
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        void addSource({ url: linkInput, shareUrl: linkInput });
-                      }}
+                    <button
+                      type="button"
+                      className="gdrive-connect-btn"
+                      disabled={isScanningDrive}
+                      onClick={() => openGoogleDriveSheet(false)}
                     >
-                      <label htmlFor="library-link">
-                        Local folder path or cloud link
-                      </label>
-                      <div className={`input-wrap${error ? " has-error" : ""}`}>
-                        <span className="input-icon" aria-hidden="true">
-                          <i className="fa-solid fa-arrow-up-right-from-square" />
-                        </span>
-                        <input
-                          id="library-link"
-                          type="text"
-                          autoComplete="url"
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          aria-describedby="library-link-hint"
-                          aria-invalid={Boolean(error)}
-                          value={linkInput}
-                          onChange={(event) => setLinkInput(event.target.value)}
-                          placeholder="D:\Music, /home/user/Music, or Drive / OneDrive / Mega link"
-                        />
-                        {linkInput && (
-                          <button
-                            type="button"
-                            className="input-clear-btn"
-                            aria-label="Clear path or link"
-                            title="Clear"
-                            onClick={() => setLinkInput("")}
-                          >
-                            <i
-                              className="fa-solid fa-xmark"
-                              aria-hidden="true"
-                            />
-                          </button>
-                        )}
-                      </div>
-                      <p id="library-link-hint" className="input-hint">
-                        Paste a shared Google Drive, OneDrive, or Mega folder
-                        URL, or a local server folder path.
-                      </p>
-                      <button className="primary-button" type="submit">
-                        <span>Connect library</span>
-                        <i
-                          className="fa-solid fa-arrow-right"
-                          aria-hidden="true"
-                        />
-                      </button>
-                    </form>
+                      <span className="gdrive-connect-icon" aria-hidden="true">
+                        <span className="google-g">G</span>
+                      </span>
+                      <span className="gdrive-connect-copy">
+                        <strong>
+                          {isScanningDrive
+                            ? "Scanning your Google Drive…"
+                            : "Connect with Google Drive"}
+                        </strong>
+                        <small>
+                          {isScanningDrive
+                            ? "Finding all audio files and folders"
+                            : "Sign in for all audio, or paste a shared link"}
+                        </small>
+                      </span>
+                      <i
+                        className={
+                          isScanningDrive
+                            ? "fa-solid fa-spinner fa-spin gdrive-connect-arrow"
+                            : "fa-solid fa-arrow-right gdrive-connect-arrow"
+                        }
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="other-providers-toggle"
+                      aria-expanded={showOtherProviders}
+                      onClick={() => setShowOtherProviders((prev) => !prev)}
+                    >
+                      <span>
+                        <i className="fa-solid fa-link" aria-hidden="true" />{" "}
+                        Other cloud or server path (OneDrive, Mega, local)
+                      </span>
+                      <i
+                        className={`fa-solid fa-chevron-${showOtherProviders ? "up" : "down"}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    {showOtherProviders && (
+                      <form
+                        className="connect-form other-providers-form"
+                        noValidate
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void addSource({ url: linkInput, shareUrl: linkInput });
+                        }}
+                      >
+                        <label htmlFor="library-link">
+                          Local folder path or cloud link
+                        </label>
+                        <div className={`input-wrap${error ? " has-error" : ""}`}>
+                          <span className="input-icon" aria-hidden="true">
+                            <i className="fa-solid fa-arrow-up-right-from-square" />
+                          </span>
+                          <input
+                            id="library-link"
+                            type="text"
+                            autoComplete="url"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            aria-describedby="library-link-hint"
+                            aria-invalid={Boolean(error)}
+                            value={linkInput}
+                            onChange={(event) => setLinkInput(event.target.value)}
+                            placeholder="D:\Music, /home/user/Music, or OneDrive / Mega / Drive link"
+                          />
+                          {linkInput && (
+                            <button
+                              type="button"
+                              className="input-clear-btn"
+                              aria-label="Clear path or link"
+                              title="Clear"
+                              onClick={() => setLinkInput("")}
+                            >
+                              <i
+                                className="fa-solid fa-xmark"
+                                aria-hidden="true"
+                              />
+                            </button>
+                          )}
+                        </div>
+                        <p id="library-link-hint" className="input-hint">
+                          Paste a shared OneDrive, Mega, or Google Drive folder
+                          URL, or a local server folder path.
+                        </p>
+                        <button className="primary-button" type="submit">
+                          <span>Connect library</span>
+                          <i
+                            className="fa-solid fa-arrow-right"
+                            aria-hidden="true"
+                          />
+                        </button>
+                      </form>
+                    )}
 
                     {error && (
                       <p
@@ -3071,7 +3231,9 @@ export default function Player() {
                                   <i className="fa-solid fa-arrow-up-right-from-square" />
                                 </span>
                                 <span className="recent-link">
-                                  {connection.url}
+                                  {connection.url === ALL_DRIVE_SENTINEL
+                                    ? "Google Drive (All audio)"
+                                    : connection.url}
                                 </span>
                                 <span
                                   className="recent-arrow"
@@ -3755,6 +3917,22 @@ export default function Player() {
                           <span className="sidebar-toggle-thumb" />
                         </span>
                       </button>
+                      {(sourceKey === ALL_DRIVE_SENTINEL ||
+                        /drive\.google\.com/i.test(sourceKey)) && (
+                        <button
+                          type="button"
+                          className="sidebar-switch-btn"
+                          disabled={isResyncing}
+                          onClick={() => {
+                            void handleResyncDrive();
+                          }}
+                        >
+                          <i
+                            className={`fa-solid ${isResyncing ? "fa-spinner fa-spin" : "fa-arrows-rotate"}`}
+                          />{" "}
+                          {isResyncing ? "Syncing Drive…" : "Sync Google Drive"}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="sidebar-switch-btn sidebar-add-source-btn"
@@ -3884,7 +4062,9 @@ export default function Player() {
                               {userProfile?.email ||
                                 (localSession
                                   ? "Offline local folder on this device"
-                                  : `Connected via: ${sourceKey}`)}
+                                  : sourceKey === ALL_DRIVE_SENTINEL
+                                    ? "Connected via Google Drive (All audio)"
+                                    : `Connected via: ${sourceKey}`)}
                             </p>
                             <div className="profile-stats">
                               <div className="stat-box">
@@ -5939,6 +6119,34 @@ export default function Player() {
                         )}
 
                         <div className="source-modal-section">
+                          <label>Connect Google Drive</label>
+                          <button
+                            type="button"
+                            className="gdrive-connect-btn gdrive-connect-btn-compact"
+                            disabled={isScanningDrive || isAddingSource}
+                            onClick={() => {
+                              setShowAddSourceModal(false);
+                              openGoogleDriveSheet(true);
+                            }}
+                          >
+                            <span
+                              className="gdrive-connect-icon"
+                              aria-hidden="true"
+                            >
+                              <span className="google-g">G</span>
+                            </span>
+                            <span className="gdrive-connect-copy">
+                              <strong>Connect with Google Drive</strong>
+                              <small>All audio files or a shared link</small>
+                            </span>
+                            <i
+                              className="fa-solid fa-arrow-right gdrive-connect-arrow"
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </div>
+
+                        <div className="source-modal-section">
                           <label>Add from device or Drive apps</label>
                           <div className="local-connect-actions">
                             <button
@@ -6168,6 +6376,251 @@ export default function Player() {
           element={<Navigate to={sourceId ? "/player" : "/login"} replace />}
         />
       </Routes>
+
+      {driveSheetMode !== "closed" && (
+        <div
+          className="drive-sheet-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-sheet-title"
+          onClick={() => {
+            if (!isScanningDrive) setDriveSheetMode("closed");
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !isScanningDrive) {
+              setDriveSheetMode("closed");
+            }
+          }}
+        >
+          <div
+            className="drive-sheet"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="drive-sheet-handle" aria-hidden="true" />
+            <div className="drive-sheet-header">
+              {driveSheetMode === "link" && (
+                <button
+                  type="button"
+                  className="drive-sheet-back"
+                  aria-label="Back to options"
+                  onClick={() => {
+                    setDriveSheetError(null);
+                    setAuthRequired(false);
+                    setDriveSheetMode("choose");
+                  }}
+                >
+                  <i className="fa-solid fa-arrow-left" aria-hidden="true" />
+                </button>
+              )}
+              <div className="drive-sheet-titles">
+                <h3 id="drive-sheet-title">
+                  {driveSheetMode === "choose"
+                    ? "Connect with Google Drive"
+                    : "Connect via Drive link"}
+                </h3>
+                <p>
+                  {driveSheetMode === "choose"
+                    ? "Choose how to load your music"
+                    : "Paste a public or private Google Drive folder link"}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                aria-label="Close"
+                disabled={isScanningDrive}
+                onClick={() => setDriveSheetMode("closed")}
+              >
+                <i className="fa-solid fa-xmark" aria-hidden="true" />
+              </button>
+            </div>
+
+            {driveSheetMode === "choose" ? (
+              <div className="drive-sheet-options">
+                <button
+                  type="button"
+                  className="drive-option-card primary"
+                  disabled={isScanningDrive}
+                  onClick={() =>
+                    void signInWithGoogle(ALL_DRIVE_SENTINEL, driveSheetAppend)
+                  }
+                >
+                  <span className="drive-option-icon google" aria-hidden="true">
+                    <span className="google-g">G</span>
+                  </span>
+                  <span className="drive-option-body">
+                    <span className="drive-option-title-row">
+                      <strong>Sign in with Google</strong>
+                      <span className="drive-option-badge">Best</span>
+                    </span>
+                    <small>
+                      Loads all audio files from your Drive with nested folders
+                      preserved.
+                    </small>
+                  </span>
+                  <i
+                    className="fa-solid fa-chevron-right drive-option-chevron"
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  className="drive-option-card"
+                  disabled={isScanningDrive}
+                  onClick={() => {
+                    setDriveSheetError(null);
+                    setAuthRequired(false);
+                    setDriveSheetMode("link");
+                  }}
+                >
+                  <span className="drive-option-icon" aria-hidden="true">
+                    <i className="fa-solid fa-link" />
+                  </span>
+                  <span className="drive-option-body">
+                    <strong>Connect via link</strong>
+                    <small>
+                      Paste a shared Google Drive folder link (public or
+                      private).
+                    </small>
+                  </span>
+                  <i
+                    className="fa-solid fa-chevron-right drive-option-chevron"
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {driveSheetError && (
+                  <p className="error-message" role="alert" aria-live="polite">
+                    <i
+                      className="fa-solid fa-circle-exclamation"
+                      aria-hidden="true"
+                    />{" "}
+                    <span>{driveSheetError}</span>
+                  </p>
+                )}
+
+                <p className="drive-sheet-trust">
+                  <i className="fa-solid fa-lock" aria-hidden="true" />{" "}
+                  Read-only access · Hymnora never modifies or deletes your
+                  files.
+                </p>
+              </div>
+            ) : (
+              <form
+                className="drive-sheet-link-form"
+                noValidate
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = driveSheetLink.trim();
+                  if (!trimmed) {
+                    setDriveSheetError("Paste a Google Drive folder link.");
+                    return;
+                  }
+                  setDriveSheetError(null);
+                  setIsScanningDrive(true);
+                  void addSource({
+                    url: trimmed,
+                    shareUrl: trimmed,
+                    append: driveSheetAppend,
+                  }).finally(() => setIsScanningDrive(false));
+                }}
+              >
+                <label htmlFor="drive-sheet-link-input">
+                  Google Drive folder link
+                </label>
+                <div
+                  className={`input-wrap${driveSheetError ? " has-error" : ""}`}
+                >
+                  <span className="input-icon" aria-hidden="true">
+                    <i className="fa-solid fa-link" />
+                  </span>
+                  <input
+                    id="drive-sheet-link-input"
+                    type="url"
+                    autoFocus
+                    autoComplete="url"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={driveSheetLink}
+                    onChange={(e) => setDriveSheetLink(e.target.value)}
+                    placeholder="https://drive.google.com/drive/folders/..."
+                  />
+                  {driveSheetLink && (
+                    <button
+                      type="button"
+                      className="input-clear-btn"
+                      aria-label="Clear link"
+                      onClick={() => setDriveSheetLink("")}
+                    >
+                      <i className="fa-solid fa-xmark" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {driveSheetError && (
+                  <p className="error-message" role="alert" aria-live="polite">
+                    <i
+                      className="fa-solid fa-circle-exclamation"
+                      aria-hidden="true"
+                    />{" "}
+                    <span>{driveSheetError}</span>
+                  </p>
+                )}
+
+                {authRequired && (
+                  <section
+                    className="google-auth-panel"
+                    aria-live="polite"
+                    aria-label="Google sign-in required"
+                  >
+                    <div>
+                      <strong>This folder is private</strong>
+                      <span>
+                        Sign in with Google to grant Hymnora read-only access.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="google-button"
+                      onClick={() =>
+                        void signInWithGoogle(
+                          authFolderId || pendingAuthLink || driveSheetLink,
+                          driveSheetAppend,
+                        )
+                      }
+                    >
+                      <span className="google-g" aria-hidden="true">
+                        G
+                      </span>{" "}
+                      Sign in with Google
+                    </button>
+                  </section>
+                )}
+
+                <button
+                  className="primary-button"
+                  type="submit"
+                  disabled={isScanningDrive}
+                >
+                  <span>
+                    {isScanningDrive ? "Loading folder…" : "Connect folder"}
+                  </span>
+                  <i
+                    className={
+                      isScanningDrive
+                        ? "fa-solid fa-spinner fa-spin"
+                        : "fa-solid fa-arrow-right"
+                    }
+                    aria-hidden="true"
+                  />
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
     </>
   );
 }

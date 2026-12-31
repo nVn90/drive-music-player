@@ -12,8 +12,14 @@ import type { Source, Track, StreamResult } from '../types.js';
 // all. Only if that fails with a permission error do we signal the caller
 // to run the OAuth/Picker flow and retry with a refreshToken attached.
 
+export const ALL_DRIVE_SENTINEL = 'drive://all';
+
+export function isAllDriveSource(urlOrId?: string): boolean {
+  return (urlOrId ?? '').trim() === ALL_DRIVE_SENTINEL;
+}
+
 export function matches(url: string): boolean {
-  return /drive\.google\.com/.test(url);
+  return isAllDriveSource(url) || /drive\.google\.com/.test(url);
 }
 
 // Pulls both the folder id AND the resourceKey (if present) out of a pasted
@@ -131,6 +137,13 @@ interface DriveClientContext {
 }
 
 async function driveClientFor(source: Source): Promise<DriveClientContext> {
+  if (isAllDriveSource(source.folderId)) {
+    if (!source.refreshToken) {
+      throw new NeedsAuthError(ALL_DRIVE_SENTINEL);
+    }
+    return { drive: oauthClient(source.refreshToken), folderId: ALL_DRIVE_SENTINEL, rkHeader: {} };
+  }
+
   const { folderId, resourceKey } = parseFolderLink(source.folderId ?? '');
   const rkHeader = resourceKeyHeader(folderId, resourceKey);
 
@@ -162,16 +175,150 @@ async function driveClientFor(source: Source): Promise<DriveClientContext> {
 // ── Typed Drive shim ─────────────────────────────────────────────────────────
 // googleapis overloads don't cleanly support custom 'headers' in params, so
 // we cast to a simpler shape that satisfies TS without lying about behaviour.
+type DriveFileItem = {
+  id?: string;
+  name?: string;
+  size?: string;
+  mimeType?: string;
+  parents?: string[];
+  resourceKey?: string;
+  ownedByMe?: boolean;
+};
+
 type SimpleDrive = {
   files: {
+    get(params: Record<string, unknown>): Promise<{ data: { id?: string } }>;
     list(params: Record<string, unknown>): Promise<{
-      data: { files?: Array<Record<string, string | undefined>> };
+      data: { files?: DriveFileItem[]; nextPageToken?: string };
     }>;
   };
 };
 
 function asSimpleDrive(drive: drive_v3.Drive): SimpleDrive {
   return drive as unknown as SimpleDrive;
+}
+
+async function listAllPages(
+  drive: SimpleDrive,
+  params: Record<string, unknown>,
+  maxPages = 20
+): Promise<DriveFileItem[]> {
+  const all: DriveFileItem[] = [];
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < maxPages; page++) {
+    const res = await drive.files.list({
+      ...params,
+      ...(pageToken ? { pageToken } : {}),
+    });
+    if (res.data.files?.length) {
+      all.push(...res.data.files);
+    }
+    pageToken = res.data.nextPageToken;
+    if (!pageToken) break;
+  }
+
+  return all;
+}
+
+// ── Full Drive scanner (Sign in with Google) ─────────────────────────────────
+// Fetches all folders and candidate audio files in 2 paginated queries instead
+// of walking folder-by-folder, then reconstructs exact nested folder paths.
+async function collectAllDriveAudioFiles(drive: SimpleDrive): Promise<Track[]> {
+  const audioCandidateQuery =
+    "(mimeType contains 'audio/' or mimeType = 'application/ogg' or mimeType = 'application/x-flac' or mimeType = 'application/octet-stream' or mimeType = 'video/webm' or name contains '.mp3' or name contains '.flac' or name contains '.m4a' or name contains '.wav' or name contains '.ogg' or name contains '.opus' or name contains '.aac' or name contains '.wma' or name contains '.aiff' or name contains '.alac') and mimeType != 'application/vnd.google-apps.folder' and trashed = false";
+
+  const [rootRes, rawFolders, rawFiles] = await Promise.all([
+    drive.files.get({ fileId: 'root', fields: 'id' }).catch(() => ({ data: { id: undefined } })),
+    listAllPages(drive, {
+      q: "mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+      fields: 'nextPageToken, files(id, name, parents)',
+      pageSize: 1000,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    }),
+    listAllPages(drive, {
+      q: audioCandidateQuery,
+      fields: 'nextPageToken, files(id, name, size, mimeType, parents, resourceKey, ownedByMe)',
+      pageSize: 1000,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    }),
+  ]);
+
+  const rootId = rootRes.data.id;
+  const folderMap = new Map<string, { name: string; parentId?: string }>();
+  for (const folder of rawFolders) {
+    if (!folder.id || !folder.name) continue;
+    folderMap.set(folder.id, { name: folder.name, parentId: folder.parents?.[0] });
+  }
+
+  function buildFolderPath(file: DriveFileItem): string {
+    const startParent = file.parents?.[0];
+    if (!startParent) {
+      return file.ownedByMe === false ? 'Shared with me' : '';
+    }
+    if (rootId && startParent === rootId) {
+      return '';
+    }
+
+    const segments: string[] = [];
+    const visited = new Set<string>();
+    let currentParent: string | undefined = startParent;
+    let reachedRoot = false;
+
+    for (let depth = 0; depth < 12 && currentParent; depth++) {
+      if (rootId && currentParent === rootId) {
+        reachedRoot = true;
+        break;
+      }
+      if (visited.has(currentParent)) break;
+      visited.add(currentParent);
+
+      const entry = folderMap.get(currentParent);
+      if (!entry) break;
+      segments.unshift(entry.name);
+      currentParent = entry.parentId;
+    }
+
+    if (!reachedRoot && file.ownedByMe === false && !currentParent) {
+      return segments.length > 0 ? `Shared with me/${segments.join('/')}` : 'Shared with me';
+    }
+    if (!reachedRoot && segments.length === 0 && file.ownedByMe === false) {
+      return 'Shared with me';
+    }
+    return segments.join('/');
+  }
+
+  const seenIds = new Set<string>();
+  const tracks: Track[] = [];
+
+  for (const file of rawFiles) {
+    const id = file.id ?? '';
+    if (!id || seenIds.has(id)) continue;
+    if (!isSupportedAudioFile(file.name, file.mimeType)) continue;
+    seenIds.add(id);
+
+    tracks.push({
+      providerFileId: id,
+      name: file.name ?? '',
+      size: Number(file.size ?? 0),
+      mimeType: normalizeAudioMime(file.name, file.mimeType),
+      resourceKey: file.resourceKey,
+      folderPath: buildFolderPath(file),
+    });
+  }
+
+  tracks.sort((a, b) => {
+    const pathCmp = (a.folderPath ?? '').localeCompare(b.folderPath ?? '', undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    });
+    if (pathCmp !== 0) return pathCmp;
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  });
+
+  return tracks;
 }
 
 // ── Recursive folder walker ───────────────────────────────────────────────────
@@ -188,41 +335,40 @@ async function collectAudioFiles(
 
   // Fetch files and subfolders in parallel for speed (filtering audio by MIME or extension
   // catches formats like .wav/.flac/.opus/.ogg that Drive occasionally tags non-audio/*)
-  const [filesRes, folderRes] = await Promise.all([
-    drive.files.list({
+  const [files, subFolders] = await Promise.all([
+    listAllPages(drive, {
       q: `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
-      fields: 'files(id, name, size, mimeType, resourceKey)',
+      fields: 'nextPageToken, files(id, name, size, mimeType, resourceKey)',
       pageSize: 1000,
       headers: rkHeader,
     }),
-    drive.files.list({
+    listAllPages(drive, {
       q: `'${folderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-      fields: 'files(id, name)',
+      fields: 'nextPageToken, files(id, name)',
       pageSize: 200,
       headers: rkHeader,
     }),
   ]);
 
   // Map audio files at this level
-  const tracks: Track[] = (filesRes.data.files ?? [])
-    .filter((f) => isSupportedAudioFile(f['name'], f['mimeType']))
+  const tracks: Track[] = files
+    .filter((f) => isSupportedAudioFile(f.name, f.mimeType))
     .map((f) => ({
-      providerFileId: f['id'] ?? '',
-      name: f['name'] ?? '',
-      size: Number(f['size'] ?? 0),
-      mimeType: normalizeAudioMime(f['name'], f['mimeType']),
-      resourceKey: f['resourceKey'],
+      providerFileId: f.id ?? '',
+      name: f.name ?? '',
+      size: Number(f.size ?? 0),
+      mimeType: normalizeAudioMime(f.name, f.mimeType),
+      resourceKey: f.resourceKey,
       folderPath,
     }));
 
   // Recurse into each subfolder
-  const subFolders = folderRes.data.files ?? [];
   const subTracks = await Promise.all(
     subFolders.map((folder) => {
       const subPath = folderPath
-        ? `${folderPath}/${folder['name'] ?? ''}`
-        : (folder['name'] ?? '');
-      return collectAudioFiles(drive, folder['id'] ?? '', rkHeader, subPath, depth + 1);
+        ? `${folderPath}/${folder.name ?? ''}`
+        : (folder.name ?? '');
+      return collectAudioFiles(drive, folder.id ?? '', rkHeader, subPath, depth + 1);
     })
   );
 
@@ -231,6 +377,9 @@ async function collectAudioFiles(
 
 export async function listFiles(source: Source): Promise<Track[]> {
   const { drive, folderId, rkHeader } = await driveClientFor(source);
+  if (isAllDriveSource(folderId)) {
+    return collectAllDriveAudioFiles(asSimpleDrive(drive));
+  }
   return collectAudioFiles(asSimpleDrive(drive), folderId, rkHeader, '');
 }
 
