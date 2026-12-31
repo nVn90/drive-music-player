@@ -42,7 +42,16 @@ const ACTIVE_SOURCE_KEY = "cloudsound.active-source";
 const USER_PROFILE_KEY = "cloudsound.user-profile";
 const REFRESH_TOKEN_KEY = "cloudsound.refresh-token";
 const VOLUME_KEY = "cloudsound.volume";
+const SHOW_BANNER_KEY = "cloudsound.show-banner";
 const DEFAULT_VOLUME = 0.2;
+
+function detectIosDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return (
+    /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
 
 // ─── Domain types ────────────────────────────────────────────────────────────
 
@@ -131,9 +140,22 @@ export default function Player() {
     } catch {
       // ignore storage errors
     }
-    return DEFAULT_VOLUME;
+    return detectIosDevice() ? 1 : DEFAULT_VOLUME;
   });
   const [isMuted, setIsMuted] = useState(false);
+  const [showBanner, setShowBanner] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(SHOW_BANNER_KEY);
+      if (saved === "true") return true;
+      if (saved === "false") return false;
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof window !== "undefined") {
+      return window.innerWidth > 760 && window.innerHeight > 540;
+    }
+    return true;
+  });
   const [playbackRate, setPlaybackRate] = useState(1);
   const [decodingStatus, setDecodingStatus] = useState<string | null>(null);
   const [showNowPlayingRail, setShowNowPlayingRail] = useState(true);
@@ -227,6 +249,9 @@ export default function Player() {
   const [listViewportWidth, setListViewportWidth] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth : 1024,
   );
+  const [windowHeight, setWindowHeight] = useState(() =>
+    typeof window !== "undefined" ? window.innerHeight : 800,
+  );
   const [listScrollTop, setListScrollTop] = useState(0);
   const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<{
     prompt: () => Promise<void>;
@@ -279,10 +304,7 @@ export default function Player() {
     };
   }
 
-  const isIosBrowser = useMemo(() => {
-    if (typeof navigator === "undefined") return false;
-    return /iphone|ipad|ipod/i.test(navigator.userAgent);
-  }, []);
+  const isIosBrowser = useMemo(() => detectIosDevice(), []);
 
   async function handleInstallApp(): Promise<void> {
     if (deferredInstallPrompt) {
@@ -346,7 +368,10 @@ export default function Player() {
   }, []);
 
   useEffect(() => {
-    const onResize = () => setListViewportWidth(window.innerWidth);
+    const onResize = () => {
+      setListViewportWidth(window.innerWidth);
+      setWindowHeight(window.innerHeight);
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -375,7 +400,7 @@ export default function Player() {
       localStorage.getItem(REFRESH_TOKEN_KEY) ?? undefined;
     if (
       active &&
-      (active.startsWith("local-fsa:") || active.startsWith("local-idb:"))
+      (active.startsWith("local-fsa:") || active.startsWith("local-idb"))
     ) {
       restoreSavedLocalLibrary(active, false)
         .then((session) => {
@@ -497,8 +522,97 @@ export default function Player() {
   const [currentMetadata, setCurrentMetadata] = useState<Metadata | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const mediaSourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const pausedPositionRef = useRef<number>(0);
   const pendingSeekRef = useRef<number | null>(null);
+
+  // On iOS Safari/PWA, HTMLMediaElement.volume is read-only (always 1.0).
+  // Routing audio through a Web Audio GainNode gives real software volume control.
+  function ensureIosAudioGraph(
+    targetVolume = volume,
+    targetMuted = isMuted,
+  ): void {
+    if (!isIosBrowser || !audioRef.current) return;
+    try {
+      const nav = navigator as Navigator & {
+        audioSession?: { type?: string };
+      };
+      if (nav.audioSession && nav.audioSession.type !== "playback") {
+        nav.audioSession.type = "playback";
+      }
+    } catch {
+      // ignore unsupported audioSession
+    }
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as Window & { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtx) return;
+
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+
+      if (!mediaSourceNodeRef.current) {
+        mediaSourceNodeRef.current = ctx.createMediaElementSource(
+          audioRef.current,
+        );
+        const gain = ctx.createGain();
+        gain.gain.value = targetMuted ? 0 : targetVolume;
+        mediaSourceNodeRef.current.connect(gain);
+        gain.connect(ctx.destination);
+        gainNodeRef.current = gain;
+      }
+
+      if (ctx.state === "suspended" || (ctx.state as string) === "interrupted") {
+        void ctx.resume().catch(() => {});
+      }
+    } catch (err) {
+      console.warn("Could not initialize iOS Web Audio gain node:", err);
+    }
+  }
+
+  function applyOutputVolume(nextVolume: number, nextMuted: boolean): void {
+    const effectiveVolume = nextMuted ? 0 : nextVolume;
+    if (audioRef.current) {
+      audioRef.current.muted = nextMuted;
+      if (!gainNodeRef.current) {
+        audioRef.current.volume = effectiveVolume;
+      } else {
+        audioRef.current.volume = 1;
+      }
+    }
+    if (gainNodeRef.current) {
+      gainNodeRef.current.gain.value = effectiveVolume;
+    }
+  }
+
+  function toggleBanner(): void {
+    setShowBanner((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SHOW_BANNER_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
+
+  useEffect(() => {
+    return () => {
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+        gainNodeRef.current = null;
+        mediaSourceNodeRef.current = null;
+      }
+    };
+  }, []);
 
   function getTrackLocalSession(
     track: Track | null | undefined,
@@ -524,9 +638,7 @@ export default function Player() {
     } catch {
       // ignore storage errors
     }
-    if (audioRef.current) {
-      audioRef.current.volume = isMuted ? 0 : volume;
-    }
+    applyOutputVolume(volume, isMuted);
   }, [volume, isMuted]);
 
   useEffect(() => {
@@ -644,10 +756,13 @@ export default function Player() {
 
   function toggleMute(): void {
     const nextMuted = !isMuted;
+    const restoredVolume = volume > 0 ? volume : isIosBrowser ? 1 : DEFAULT_VOLUME;
+    ensureIosAudioGraph(restoredVolume, nextMuted);
     setIsMuted(nextMuted);
-    if (audioRef.current) {
-      audioRef.current.volume = nextMuted ? 0 : volume || DEFAULT_VOLUME;
+    if (!nextMuted && volume === 0) {
+      setVolume(restoredVolume);
     }
+    applyOutputVolume(restoredVolume, nextMuted);
   }
 
   useEffect(() => {
@@ -688,15 +803,17 @@ export default function Player() {
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         const nextVol = Math.min(1, Number((volume + 0.05).toFixed(2)));
+        ensureIosAudioGraph(nextVol, false);
         setVolume(nextVol);
         setIsMuted(false);
-        if (audioRef.current) audioRef.current.volume = nextVol;
+        applyOutputVolume(nextVol, false);
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
         const nextVol = Math.max(0, Number((volume - 0.05).toFixed(2)));
+        ensureIosAudioGraph(nextVol, nextVol === 0);
         setVolume(nextVol);
         setIsMuted(nextVol === 0);
-        if (audioRef.current) audioRef.current.volume = nextVol;
+        applyOutputVolume(nextVol, nextVol === 0);
       } else if (e.key === "m" || e.key === "M") {
         toggleMute();
       } else if (e.key === "n" || e.key === "N") {
@@ -1732,6 +1849,7 @@ export default function Player() {
         audioRef.current.src = nextUrl;
         audioRef.current.load();
         if (prevUrl) URL.revokeObjectURL(prevUrl);
+        ensureIosAudioGraph();
         audioRef.current.play().catch((err: unknown) => {
           if ((err as { name?: string })?.name === "AbortError") return;
           void tryAudioFallback(track).then((ok) => {
@@ -1755,6 +1873,7 @@ export default function Player() {
     audioRef.current.src = url;
     audioRef.current.load();
     if (prevUrl) URL.revokeObjectURL(prevUrl);
+    ensureIosAudioGraph();
     audioRef.current.play().catch((err: unknown) => {
       if ((err as { name?: string })?.name === "AbortError") return;
       void tryAudioFallback(track).then((ok) => {
@@ -1859,6 +1978,7 @@ export default function Player() {
         activeAudioUrlRef.current
       ) {
         if (audioRef.current.src && activeAudioUrlRef.current) {
+          ensureIosAudioGraph();
           audioRef.current.play().catch(() => setIsPlaying(false));
         } else {
           void playTrack(current);
@@ -1868,6 +1988,7 @@ export default function Player() {
       pendingSeekRef.current = pausedPositionRef.current;
       audioRef.current.src = streamUrl(current);
       audioRef.current.load();
+      ensureIosAudioGraph();
       audioRef.current.play().catch(() => setIsPlaying(false));
     } else {
       pausePlayback();
@@ -2231,7 +2352,12 @@ export default function Player() {
     sourceId,
   ]);
 
-  const baseRowHeight = listViewportWidth <= 760 ? 64 : 74;
+  const isCompactLandscape = windowHeight <= 520;
+  const baseRowHeight = isCompactLandscape
+    ? 48
+    : listViewportWidth <= 760
+      ? 64
+      : 74;
   const songsPerScreen = Math.max(
     1,
     Math.floor(listViewportHeight / baseRowHeight),
@@ -2417,9 +2543,11 @@ export default function Player() {
     const rawVolume = Number(event.target.value);
     if (!Number.isFinite(rawVolume)) return;
     const nextVolume = Math.max(0, Math.min(1, rawVolume));
+    const nextMuted = nextVolume === 0;
+    ensureIosAudioGraph(nextVolume, nextMuted);
     setVolume(nextVolume);
-    setIsMuted(nextVolume === 0);
-    if (audioRef.current) audioRef.current.volume = nextVolume;
+    setIsMuted(nextMuted);
+    applyOutputVolume(nextVolume, nextMuted);
   }
 
   function reconnect(link: string): void {
@@ -2514,7 +2642,6 @@ export default function Player() {
         multiple
         tabIndex={-1}
         aria-hidden="true"
-        accept="audio/*,.mp3,.wav,.wave,.flac,.ogg,.oga,.opus,.spx,.m4a,.m4b,.m4p,.m4r,.aac,.adts,.webm,.wma,.aiff,.aif,.aifc,.alac,.amr,.3gp,.3g2,.caf,.wv,.ape,.mpc,.dsf,.dff,.ac3,.eac3,.dts,.tta,.tak,.shn,.ra,.ram,.au,.snd,.voc"
         style={{ display: "none" }}
         onChange={(e) => void handleLocalFilesSelected(e)}
       />
@@ -2672,8 +2799,9 @@ export default function Player() {
                         </span>
                       </div>
                       <p className="local-connect-desc">
-                        Works 100% offline. Automatically scans nested
-                        subfolders and saves your library on this device.
+                        Works 100% offline. Scan local folders or import songs
+                        from iCloud Drive, Google Drive, OneDrive, Dropbox, and
+                        other Drive apps via the system picker.
                       </p>
                       <div className="local-connect-actions">
                         <button
@@ -2704,10 +2832,10 @@ export default function Player() {
                           }}
                         >
                           <i
-                            className="fa-solid fa-file-audio"
+                            className="fa-solid fa-cloud-arrow-down"
                             aria-hidden="true"
                           />{" "}
-                          Pick audio files
+                          Files / Drive apps
                         </button>
                       </div>
 
@@ -3612,6 +3740,23 @@ export default function Player() {
                       </div>
                       <button
                         type="button"
+                        role="switch"
+                        aria-checked={showBanner}
+                        className={`sidebar-switch-btn sidebar-toggle-btn ${showBanner ? "is-on" : ""}`}
+                        onClick={toggleBanner}
+                      >
+                        <span className="sidebar-toggle-label">
+                          <i className="fa-regular fa-image" /> Show banner
+                        </span>
+                        <span
+                          className="sidebar-toggle-track"
+                          aria-hidden="true"
+                        >
+                          <span className="sidebar-toggle-thumb" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
                         className="sidebar-switch-btn sidebar-add-source-btn"
                         onClick={() => {
                           setAddSourceError(null);
@@ -3767,25 +3912,27 @@ export default function Player() {
                         path="/player"
                         element={
                           <>
-                            <section className="hero-banner">
-                              <div>
-                                <p className="eyebrow">
-                                  YOUR PERSONAL SOUNDTRACK
-                                </p>
-                                <h1>
-                                  Good {getGreeting()}
-                                  <span>.</span>
-                                </h1>
-                                <p className="hero-caption">
-                                  Pick up where you left off.
-                                </p>
-                              </div>
-                              <div className="hero-art">
-                                <span>♪</span>
-                                <span>♫</span>
-                                <span>♩</span>
-                              </div>
-                            </section>
+                            {showBanner && (
+                              <section className="hero-banner">
+                                <div>
+                                  <p className="eyebrow">
+                                    YOUR PERSONAL SOUNDTRACK
+                                  </p>
+                                  <h1>
+                                    Good {getGreeting()}
+                                    <span>.</span>
+                                  </h1>
+                                  <p className="hero-caption">
+                                    Pick up where you left off.
+                                  </p>
+                                </div>
+                                <div className="hero-art">
+                                  <span>♪</span>
+                                  <span>♫</span>
+                                  <span>♩</span>
+                                </div>
+                              </section>
+                            )}
 
                             <section className="library-section">
                               <div className="section-heading">
@@ -5064,14 +5211,7 @@ export default function Player() {
                       <div className="volume-control">
                         <button
                           className={`volume-mute-btn ${isMuted ? "muted" : ""}`}
-                          onClick={() => {
-                            const nextMuted = !isMuted;
-                            setIsMuted(nextMuted);
-                            if (audioRef.current)
-                              audioRef.current.volume = nextMuted
-                                ? 0
-                                : volume || DEFAULT_VOLUME;
-                          }}
+                          onClick={toggleMute}
                           aria-label={isMuted ? "Unmute" : "Mute"}
                           title={isMuted ? "Unmute" : "Mute"}
                         >
@@ -5605,7 +5745,10 @@ export default function Player() {
                   preload="metadata"
                   onError={handleAudioError}
                   onEnded={playNext}
-                  onPlay={() => setIsPlaying(true)}
+                  onPlay={() => {
+                    ensureIosAudioGraph();
+                    setIsPlaying(true);
+                  }}
                   onPause={() => setIsPlaying(false)}
                   onTimeUpdate={(event) => {
                     const nextTime = event.currentTarget.currentTime;
@@ -5796,7 +5939,7 @@ export default function Player() {
                         )}
 
                         <div className="source-modal-section">
-                          <label>Add offline folder from device</label>
+                          <label>Add from device or Drive apps</label>
                           <div className="local-connect-actions">
                             <button
                               type="button"
@@ -5826,10 +5969,10 @@ export default function Player() {
                               }}
                             >
                               <i
-                                className="fa-solid fa-file-audio"
+                                className="fa-solid fa-cloud-arrow-down"
                                 aria-hidden="true"
                               />{" "}
-                              Add audio files
+                              Files / Drive apps
                             </button>
                           </div>
                         </div>

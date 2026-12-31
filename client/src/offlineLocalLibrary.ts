@@ -353,7 +353,7 @@ export async function openLocalFileList(fileList: FileList): Promise<LocalLibrar
   const audioFiles = files.filter((file) => isSupportedAudio(file.name, file.type));
 
   if (audioFiles.length === 0) {
-    throw new Error('No supported audio files found in the selected folder.');
+    throw new Error('No supported audio files found in the selected files or folder.');
   }
 
   const firstRel = (audioFiles[0] as File & { webkitRelativePath?: string }).webkitRelativePath ?? '';

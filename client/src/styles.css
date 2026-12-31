@@ -36,10 +36,18 @@
 *::-webkit-scrollbar-corner {
   background: #141612;
 }
+html {
+  min-height: 100%;
+  overflow-x: clip;
+  background: #11110f;
+}
 body {
   margin: 0;
   min-width: 320px;
+  min-height: 100%;
+  overflow-x: clip;
   background: #11110f;
+  -webkit-overflow-scrolling: touch;
 }
 button,
 input {
@@ -65,16 +73,15 @@ i {
 
 .connect-page {
   min-height: 100vh;
-  min-height: 100dvh;
+  min-height: 100svh;
   display: grid;
   place-items: center;
   padding:
-    max(20px, env(safe-area-inset-top))
-    max(16px, env(safe-area-inset-right))
-    max(24px, env(safe-area-inset-bottom))
-    max(16px, env(safe-area-inset-left));
-  overflow-x: hidden;
-  overflow-y: auto;
+    max(20px, env(safe-area-inset-top, 0px))
+    max(16px, env(safe-area-inset-right, 0px))
+    max(28px, env(safe-area-inset-bottom, 0px))
+    max(16px, env(safe-area-inset-left, 0px));
+  overflow: clip;
   position: relative;
   background:
     radial-gradient(circle at 15% 20%, #273e41 0, transparent 34%),
@@ -321,8 +328,8 @@ p {
 }
 
 .app-shell {
-  height: 100vh;
-  height: 100dvh;
+  position: fixed;
+  inset: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -739,8 +746,7 @@ p {
   touch-action: pan-y;
   position: relative;
   border-top: 1px solid #2a2c27;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
+  overscroll-behavior-y: contain;
 }
 .track-list-spacer {
   position: relative;
@@ -767,7 +773,6 @@ p {
   top: 0;
   left: 0;
   right: 0;
-  will-change: transform;
 }
 .track-row[draggable="true"] {
   cursor: grab;
@@ -1115,6 +1120,9 @@ input[type="range"] {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
   padding: 40px;
   display: flex;
   flex-direction: column;
@@ -1271,10 +1279,13 @@ input[type="range"] {
     transform: translateX(-100%);
     transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
     width: min(290px, 84vw);
-    height: 100dvh;
-    padding-top: max(22px, env(safe-area-inset-top));
-    padding-bottom: max(20px, env(safe-area-inset-bottom));
+    height: 100%;
+    padding-top: max(22px, env(safe-area-inset-top, 0px));
+    padding-bottom: max(20px, env(safe-area-inset-bottom, 0px));
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
   }
   .sidebar.mobile-open {
     transform: translateX(0);
@@ -1342,10 +1353,10 @@ input[type="range"] {
   .connect-page {
     align-items: start;
     padding:
-      max(16px, env(safe-area-inset-top))
-      max(12px, env(safe-area-inset-right))
-      max(20px, env(safe-area-inset-bottom))
-      max(12px, env(safe-area-inset-left));
+      max(16px, env(safe-area-inset-top, 0px))
+      max(12px, env(safe-area-inset-right, 0px))
+      max(28px, env(safe-area-inset-bottom, 0px))
+      max(12px, env(safe-area-inset-left, 0px));
   }
   .connect-card {
     padding: 22px 18px;
@@ -2369,9 +2380,12 @@ input[type="range"] {
   max-width: 500px;
   width: 100%;
   height: 100%;
-  max-height: 100dvh;
+  max-height: 100%;
   overflow-y: auto;
-  padding: max(20px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
+  padding: max(20px, env(safe-area-inset-top, 0px)) 24px max(24px, env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -3064,6 +3078,40 @@ input[type="range"] {
 .sidebar-install-btn {
   border-color: rgba(216, 243, 106, 0.35);
   color: #d8f36a;
+}
+.sidebar-toggle-btn {
+  justify-content: space-between;
+  padding: 9px 10px;
+}
+.sidebar-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sidebar-toggle-track {
+  width: 32px;
+  height: 18px;
+  border-radius: 999px;
+  background: #353930;
+  padding: 2px;
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background-color 0.16s ease;
+}
+.sidebar-toggle-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #c5c8be;
+  transition: transform 0.16s ease, background-color 0.16s ease;
+}
+.sidebar-toggle-btn.is-on .sidebar-toggle-track {
+  background: #d8f36a;
+}
+.sidebar-toggle-btn.is-on .sidebar-toggle-thumb {
+  transform: translateX(14px);
+  background: #151513;
 }
 .pwa-install-banner {
   width: 100%;
@@ -4081,6 +4129,8 @@ input[type="range"] {
 }
 .source-modal-body {
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   gap: 18px;
 }
 .source-modal-section {
@@ -4095,6 +4145,8 @@ input[type="range"] {
   gap: 6px;
   max-height: 150px;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
 }
 .loaded-source-row {
   display: flex;
@@ -4151,6 +4203,8 @@ input[type="range"] {
   gap: 8px;
   max-height: 120px;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
 }
 .subfolder-chip.loaded {
   opacity: 0.55;
@@ -4215,6 +4269,194 @@ input[type="range"] {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: #9ba193;
+}
+
+/* ── Compact Landscape Phones (e.g. iPhone 17 ~874×402) ── */
+@media (max-height: 520px) and (orientation: landscape) {
+  .content-area {
+    padding:
+      0
+      max(16px, env(safe-area-inset-right, 0px))
+      4px
+      max(16px, env(safe-area-inset-left, 0px));
+  }
+  .topbar {
+    height: auto;
+    min-height: calc(44px + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+    gap: 12px;
+  }
+  .topbar .search-box,
+  .history-buttons {
+    display: none;
+  }
+  .topbar-mobile-brand {
+    display: inline-flex;
+    font-size: 14px;
+    gap: 6px;
+  }
+  .topbar-mobile-brand .brand-mark.small {
+    width: 22px;
+    height: 22px;
+  }
+  .hamburger-btn {
+    font-size: 20px;
+    padding-right: 6px;
+  }
+  .topbar-avatar {
+    width: 28px;
+    height: 28px;
+    font-size: 12px;
+    margin-left: 8px;
+  }
+  .hero-banner {
+    min-height: 46px;
+    padding: 8px 16px;
+  }
+  .hero-banner .eyebrow,
+  .hero-caption,
+  .hero-art {
+    display: none;
+  }
+  .hero-banner h1 {
+    margin: 0;
+    font-size: 20px;
+    line-height: 1.1;
+  }
+  .library-section {
+    padding-top: 6px;
+  }
+  .section-heading {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .section-heading .eyebrow {
+    display: none;
+  }
+  .section-heading h2 {
+    font-size: 18px;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .library-tools {
+    width: auto;
+    flex-wrap: nowrap;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .library-search-box {
+    min-width: 120px;
+    width: 165px;
+    padding: 4px 8px;
+    flex: 0 1 165px;
+  }
+  .library-search-box input {
+    width: 100%;
+    font-size: 11px;
+  }
+  .library-tools select {
+    padding: 4px 6px;
+    font-size: 10px;
+  }
+  .track-count {
+    font-size: 10px;
+    white-space: nowrap;
+  }
+  .track-row {
+    min-height: 48px;
+    padding: 4px 10px;
+    gap: 10px;
+  }
+  .track-number {
+    width: 20px;
+    font-size: 11px;
+  }
+  .track-art {
+    width: 34px;
+    height: 34px;
+    font-size: 14px;
+  }
+  .track-info {
+    gap: 1px;
+  }
+  .track-info strong {
+    font-size: 13px;
+  }
+  .track-info small {
+    font-size: 10px;
+  }
+  .track-ext-badge {
+    padding: 2px 5px;
+    font-size: 9px;
+  }
+  .player-bar {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+    min-height: 54px;
+    gap: 12px;
+    padding:
+      6px
+      max(16px, env(safe-area-inset-right, 0px))
+      max(6px, env(safe-area-inset-bottom, 0px))
+      max(16px, env(safe-area-inset-left, 0px));
+  }
+  .player-bar .volume-control {
+    display: none !important;
+  }
+  .player-min-mobile-btn {
+    display: grid !important;
+  }
+  .now-art {
+    width: 36px;
+    height: 36px;
+    flex: 0 0 36px;
+    font-size: 16px;
+  }
+  .now-playing div {
+    gap: 2px;
+  }
+  .now-playing strong {
+    font-size: 12px;
+  }
+  .now-playing small {
+    font-size: 10px;
+  }
+  .player-controls {
+    gap: 3px;
+  }
+  .control-buttons {
+    gap: 12px;
+  }
+  .control-buttons .play-button {
+    width: 32px;
+    height: 32px;
+    font-size: 12px;
+  }
+  .progress-row {
+    gap: 6px;
+    font-size: 10px;
+  }
+  .sidebar {
+    padding-top: max(12px, env(safe-area-inset-top, 0px));
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+  }
+  .sidebar-brand {
+    margin: 0 8px 18px;
+  }
+  .sidebar-section {
+    margin-top: 16px;
+  }
+  .fs-container {
+    padding:
+      max(10px, env(safe-area-inset-top, 0px))
+      max(20px, env(safe-area-inset-right, 0px))
+      max(10px, env(safe-area-inset-bottom, 0px))
+      max(20px, env(safe-area-inset-left, 0px));
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
