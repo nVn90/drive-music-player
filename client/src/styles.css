@@ -776,6 +776,7 @@ p {
   top: 0;
   left: 0;
   right: 0;
+  overflow: hidden;
 }
 .track-row[draggable="true"] {
   cursor: grab;
@@ -836,6 +837,11 @@ p {
 .track-info small {
   color: #777b72;
   font: 11px var(--font-sans);
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .track-ext-badge {
   flex: 0 0 auto;
@@ -3473,6 +3479,12 @@ input[type="range"] {
     color: #d8f36a;
     font: 500 11px/1.2 var(--font-sans);
     max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .fs-folder-pill-text {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

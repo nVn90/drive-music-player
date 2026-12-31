@@ -4826,17 +4826,39 @@ export default function Player() {
                                           {(() => {
                                             const { title, ext } =
                                               splitSongNameAndExt(track.name);
+                                            const showSubtitle =
+                                              selectedView !== "all" ||
+                                              Boolean(debouncedQuery.trim());
+                                            const folderSegments = (
+                                              track.folderPath ?? ""
+                                            )
+                                              .split("/")
+                                              .filter(Boolean);
+                                            const leafFolder =
+                                              folderSegments[
+                                                folderSegments.length - 1
+                                              ] ?? "";
+                                            const subtitleText =
+                                              leafFolder ||
+                                              (isLocalMode
+                                                ? "Local library"
+                                                : "Cloud library");
                                             return (
                                               <>
-                                                <span className="track-info">
+                                                <span
+                                                  className="track-info"
+                                                  title={
+                                                    track.folderPath
+                                                      ? `${title}\n${track.folderPath}`
+                                                      : title
+                                                  }
+                                                >
                                                   <strong>{title}</strong>
-                                                  <small>
-                                                    {track.folderPath
-                                                      ? track.folderPath
-                                                      : isLocalMode
-                                                        ? "Local library"
-                                                        : "Cloud library"}
-                                                  </small>
+                                                  {showSubtitle && (
+                                                    <small>
+                                                      {subtitleText}
+                                                    </small>
+                                                  )}
                                                 </span>
                                                 {ext && (
                                                   <span className="track-ext-badge">
@@ -5769,9 +5791,17 @@ export default function Player() {
                                     return (
                                       <div className="fs-meta-pills">
                                         {current?.folderPath && (
-                                          <span className="fs-folder-pill fs-desktop-only">
-                                            <i className="fa-solid fa-folder-open" />{" "}
-                                            {current.folderPath}
+                                          <span
+                                            className="fs-folder-pill fs-desktop-only"
+                                            title={current.folderPath}
+                                          >
+                                            <i
+                                              className="fa-solid fa-folder-open"
+                                              aria-hidden="true"
+                                            />
+                                            <span className="fs-folder-pill-text">
+                                              {current.folderPath}
+                                            </span>
                                           </span>
                                         )}
                                         {q && (
