@@ -5,9 +5,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY client/package.json ./client/
 COPY server/package.json ./server/
-# Use `npm install` so Linux/Alpine optional binaries are fetched even when
-# package-lock.json was generated on Windows (npm/cli#4828).
-RUN npm install --workspace=drive-music-player-client --no-audit --no-fund
+RUN npm ci --workspace=drive-music-player-client --no-audit --no-fund
 # Copy source and build (outputs to /app/server/public due to vite.config.js)
 COPY client/ ./client/
 ARG VITE_API_URL=/api
@@ -20,7 +18,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY client/package.json ./client/
 COPY server/package.json ./server/
-RUN npm install --workspace=drive-music-player-server --no-audit --no-fund
+RUN npm ci --workspace=drive-music-player-server --no-audit --no-fund
 COPY server/tsconfig.json ./server/
 COPY server/src/ ./server/src/
 RUN npm run build --workspace=drive-music-player-server
@@ -31,7 +29,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY client/package.json ./client/
 COPY server/package.json ./server/
-RUN npm install --workspace=drive-music-player-server --omit=dev --no-audit --no-fund && mkdir -p /app/server/node_modules
+RUN npm ci --workspace=drive-music-player-server --omit=dev --no-audit --no-fund && mkdir -p /app/server/node_modules
 WORKDIR /app/server
 
 # ── Stage 4: Production Image ─────────────────────────────────────────────────
