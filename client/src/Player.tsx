@@ -41,6 +41,7 @@ const REMOVED_AUTO_LIBS_KEY = "cloudsound.removed-auto-libs";
 const CUSTOM_LIB_NAMES_KEY = "cloudsound.custom-lib-names";
 const AUTO_LIBS_ORDER_KEY = "cloudsound.auto-libs-order";
 const ACTIVE_SOURCE_KEY = "cloudsound.active-source";
+const LAST_SOURCE_ID_KEY = "cloudsound.last-source-id";
 const USER_PROFILE_KEY = "cloudsound.user-profile";
 const REFRESH_TOKEN_KEY = "cloudsound.refresh-token";
 const VOLUME_KEY = "cloudsound.volume";
@@ -419,12 +420,51 @@ export default function Player() {
           setIsInitializing(false);
         });
     } else if (active) {
-      void addSource({
-        url: active,
-        shareUrl: active,
-        folderId: active,
-        refreshToken: savedRefreshToken,
-      }).finally(() => {
+      const cachedSourceId = localStorage.getItem(LAST_SOURCE_ID_KEY);
+      const restoreFull = () =>
+        addSource({
+          url: active === ALL_DRIVE_SENTINEL ? undefined : active,
+          shareUrl: active === ALL_DRIVE_SENTINEL ? undefined : active,
+          folderId: active,
+          refreshToken: savedRefreshToken,
+        });
+
+      const restorePromise = cachedSourceId
+        ? fetch(`${API_BASE}/sources/${encodeURIComponent(cachedSourceId)}/tracks`)
+            .then(async (res) => {
+              if (!res.ok) return restoreFull();
+              const data = (await res.json()) as { tracks?: Track[] };
+              const rawTracks = data.tracks ?? [];
+              const label = deriveSourceLabel(active);
+              const taggedTracks: Track[] = rawTracks.map((t) => ({
+                ...t,
+                remoteFileId: t.providerFileId,
+                trackSourceId: cachedSourceId,
+              }));
+              const entry: LoadedSourceEntry = {
+                id: cachedSourceId,
+                kind: "remote",
+                label,
+                key: active,
+                trackCount: taggedTracks.length,
+              };
+              setSourceId(cachedSourceId);
+              setSourceKey(active);
+              setSourceAuthenticated(Boolean(savedRefreshToken));
+              setSelectedView("all");
+              setSelectedSubfolder("");
+              const nextTracks = mergeSourceIntoLibrary(
+                taggedTracks,
+                entry,
+                false,
+              );
+              syncSavedTrackOrder(nextTracks, active);
+              return true;
+            })
+            .catch(() => restoreFull())
+        : restoreFull();
+
+      void restorePromise.finally(() => {
         setIsInitializing(false);
       });
     } else {
@@ -1510,6 +1550,7 @@ export default function Player() {
     loadedSourcesRef.current = [];
     tracksRef.current = [];
     localStorage.removeItem(ACTIVE_SOURCE_KEY);
+    localStorage.removeItem(LAST_SOURCE_ID_KEY);
     localStorage.removeItem(REFRESH_TOKEN_KEY);
     localStorage.removeItem(USER_PROFILE_KEY);
     if (options?.clearGoogleHistory) {
@@ -1676,6 +1717,9 @@ export default function Player() {
         setSourceId(nextSourceId || null);
         setSourceKey(connectedSourceKey);
         localStorage.setItem(ACTIVE_SOURCE_KEY, connectedSourceKey);
+        if (nextSourceId) {
+          localStorage.setItem(LAST_SOURCE_ID_KEY, nextSourceId);
+        }
         setSelectedView("all");
         setSelectedSubfolder("");
         const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
@@ -2814,7 +2858,49 @@ export default function Player() {
   }
 
   if (isInitializing) {
-    return <div style={{ height: "100vh", background: "#11110f" }} />;
+    const activeSource =
+      typeof window !== "undefined"
+        ? localStorage.getItem(ACTIVE_SOURCE_KEY)
+        : null;
+    const isDriveInit =
+      activeSource === ALL_DRIVE_SENTINEL ||
+      /drive\.google\.com/i.test(activeSource ?? "");
+    return (
+      <div className="init-screen" role="status" aria-live="polite">
+        <div className="init-card">
+          <img
+            src="/hymnora-favicon.svg"
+            alt="Hymnora"
+            className="brand-mark"
+          />
+          <div className="init-spinner-row">
+            <i className="fa-solid fa-spinner fa-spin" aria-hidden="true" />
+            <strong>
+              {isDriveInit
+                ? "Reconnecting your Google Drive…"
+                : "Loading your library…"}
+            </strong>
+          </div>
+          <p>
+            {isDriveInit
+              ? "This can take a few seconds after a server restart."
+              : "Restoring your music library."}
+          </p>
+          <button
+            type="button"
+            className="init-cancel-btn"
+            onClick={() => {
+              localStorage.removeItem(ACTIVE_SOURCE_KEY);
+              localStorage.removeItem(LAST_SOURCE_ID_KEY);
+              setIsInitializing(false);
+              navigate("/login");
+            }}
+          >
+            Cancel &amp; choose another library
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return (
