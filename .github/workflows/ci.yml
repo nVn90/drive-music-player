@@ -25,39 +25,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ── Client ────────────────────────────────────────────────────────────────
-      - name: Set up Node (client)
+      - name: Set up Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: client/package-lock.json
+          cache-dependency-path: package-lock.json
 
-      - name: Install client deps
-        working-directory: client
+      - name: Install workspace deps
         run: npm ci
 
+      # ── Client ────────────────────────────────────────────────────────────────
       - name: Typecheck & build client
-        working-directory: client
-        run: npm run build
+        run: npm run build --workspace=drive-music-player-client
         env:
           VITE_API_URL: /api
 
       # ── Server ────────────────────────────────────────────────────────────────
-      - name: Set up Node (server)
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: server/package-lock.json
-
-      - name: Install server deps (all — needed for tsc)
-        working-directory: server
-        run: npm ci
-
       - name: Typecheck & build server
-        working-directory: server
-        run: npm run build
+        run: npm run build --workspace=drive-music-player-server
 
       - name: Smoke-test server starts
         working-directory: server
@@ -65,9 +51,9 @@ jobs:
         run: |
           node dist/server.js &
           SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
           sleep 3
-          curl -sf http://localhost:4000/healthz || (kill $SERVER_PID; exit 1)
-          kill $SERVER_PID
+          curl -sf http://localhost:4000/healthz
         env:
           PORT: 4000
           CLIENT_URL: http://localhost:5173
