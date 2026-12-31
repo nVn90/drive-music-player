@@ -9,6 +9,7 @@ import {
 } from "react-router-dom";
 import {
   extractLocalTrackMetadata,
+  isLocalFileReadable,
   listSavedLocalLibraries,
   LocalPermissionError,
   openLocalDirectoryPicker,
@@ -239,6 +240,8 @@ export default function Player() {
   const activeAudioUrlRef = useRef<string | null>(null);
   const playbackAttemptRef = useRef(0);
   const fallbackAttemptedForRef = useRef<string | null>(null);
+  const localReloadAttemptedForRef = useRef<string | null>(null);
+  const lastPlaybackFailureRef = useRef<string | null>(null);
   const fallbackPromiseRef = useRef<{
     fileId: string;
     promise: Promise<boolean>;
@@ -334,6 +337,11 @@ export default function Player() {
   async function refreshSavedLocalLibraries(): Promise<void> {
     const libs = await listSavedLocalLibraries();
     setSavedLocalLibraries(libs);
+  }
+
+  function revokeObjectUrlSoon(url: string | null): void {
+    if (!url) return;
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function clearLocalObjectUrls(): void {
@@ -2012,8 +2020,15 @@ export default function Player() {
         const remoteId = getTrackRemoteFileId(track);
         const trackSid = getTrackSourceId(track);
         if (trackLocal) {
-          const file = await trackLocal.getFile(remoteId);
-          if (!file || attempt !== playbackAttemptRef.current) return false;
+          let file = await trackLocal.getFile(remoteId);
+          if (file && !(await isLocalFileReadable(file))) {
+            file = await trackLocal.getFile(remoteId, { fresh: true });
+          }
+          if (!file || !(await isLocalFileReadable(file))) {
+            lastPlaybackFailureRef.current = `Lost access to local file "${track.name}". Please re-select your local files or folder.`;
+            return false;
+          }
+          if (attempt !== playbackAttemptRef.current) return false;
           buffer = await file.arrayBuffer();
         } else if (trackSid) {
           const fullBuffer = await fetchFullTrackBuffer(track);
@@ -2050,14 +2065,37 @@ export default function Player() {
         activeAudioUrlRef.current = nextUrl;
         audioRef.current.src = nextUrl;
         audioRef.current.load();
-        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        revokeObjectUrlSoon(prevUrl);
         await audioRef.current.play();
         setError(null);
         setIsPlaying(true);
         return true;
-      } catch {
+      } catch (err: unknown) {
         if (attempt === playbackAttemptRef.current) {
           setDecodingStatus(null);
+          const trackLocal = getTrackLocalSession(track);
+          const domName = (err as { name?: string })?.name;
+          if (trackLocal && err instanceof LocalPermissionError) {
+            setLocalPermissionPrompt({
+              id: trackLocal.id,
+              label: trackLocal.label,
+            });
+            lastPlaybackFailureRef.current = `Permission needed to access "${trackLocal.label}". Re-open the folder to resume playback.`;
+          } else if (
+            trackLocal &&
+            (domName === "NotAllowedError" || domName === "SecurityError")
+          ) {
+            setLocalPermissionPrompt({
+              id: trackLocal.id,
+              label: trackLocal.label,
+            });
+            lastPlaybackFailureRef.current = `Permission needed to access "${trackLocal.label}". Re-open the folder to resume playback.`;
+          } else if (
+            trackLocal &&
+            (domName === "NotReadableError" || domName === "NotFoundError")
+          ) {
+            lastPlaybackFailureRef.current = `Lost access to local file "${track.name}". Please re-select your local files or folder.`;
+          }
         }
         return false;
       } finally {
@@ -2072,7 +2110,10 @@ export default function Player() {
     return promise;
   }
 
-  async function playTrack(track: Track): Promise<void> {
+  async function playTrack(
+    track: Track,
+    options?: { startTime?: number; forceFresh?: boolean },
+  ): Promise<void> {
     setError(null);
     setDecodingStatus(null);
     setCurrent(track);
@@ -2083,15 +2124,35 @@ export default function Player() {
     cancelPendingLastTrackCache();
     fallbackAttemptedForRef.current = null;
     fallbackPromiseRef.current = null;
+    lastPlaybackFailureRef.current = null;
+    if (!options?.forceFresh) {
+      localReloadAttemptedForRef.current = null;
+    }
+    const startTime =
+      typeof options?.startTime === "number" &&
+      Number.isFinite(options.startTime) &&
+      options.startTime > 0
+        ? options.startTime
+        : null;
+    pendingSeekRef.current = startTime;
     const trackLocal = getTrackLocalSession(track);
     const remoteFileId = getTrackRemoteFileId(track);
 
     if (trackLocal) {
       try {
-        const file = await trackLocal.getFile(remoteFileId);
+        let file = await trackLocal.getFile(remoteFileId, {
+          fresh: Boolean(options?.forceFresh),
+        });
         if (attempt !== playbackAttemptRef.current) return;
-        if (!file) {
-          setError(`Could not read "${track.name}" from the local folder.`);
+        if (file && !(await isLocalFileReadable(file)) && !options?.forceFresh) {
+          file = await trackLocal.getFile(remoteFileId, { fresh: true });
+          if (attempt !== playbackAttemptRef.current) return;
+        }
+        if (!file || !(await isLocalFileReadable(file))) {
+          pendingSeekRef.current = null;
+          setError(
+            `Lost access to local file "${track.name}". Please re-select your local files or folder.`,
+          );
           setIsPlaying(false);
           return;
         }
@@ -2111,20 +2172,55 @@ export default function Player() {
         activeAudioUrlRef.current = nextUrl;
         audioRef.current.src = nextUrl;
         audioRef.current.load();
-        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        revokeObjectUrlSoon(prevUrl);
         ensureIosAudioGraph();
         audioRef.current.play().catch((err: unknown) => {
           if ((err as { name?: string })?.name === "AbortError") return;
+          if (
+            !options?.forceFresh &&
+            localReloadAttemptedForRef.current !== track.providerFileId &&
+            attempt === playbackAttemptRef.current
+          ) {
+            localReloadAttemptedForRef.current = track.providerFileId;
+            const resumeAt =
+              audioRef.current?.currentTime || startTime || 0;
+            void playTrack(track, { startTime: resumeAt, forceFresh: true });
+            return;
+          }
           void tryAudioFallback(track).then((ok) => {
             if (!ok && attempt === playbackAttemptRef.current) {
               setIsPlaying(false);
-              setError(`Your browser could not decode "${track.name}".`);
+              setError(
+                lastPlaybackFailureRef.current ||
+                  `Your browser could not decode "${track.name}".`,
+              );
             }
           });
         });
         setIsPlaying(true);
-      } catch {
-        setError(`Failed to open local audio file "${track.name}".`);
+      } catch (err: unknown) {
+        if (attempt !== playbackAttemptRef.current) return;
+        pendingSeekRef.current = null;
+        const domName = (err as { name?: string })?.name;
+        if (
+          err instanceof LocalPermissionError ||
+          domName === "NotAllowedError" ||
+          domName === "SecurityError"
+        ) {
+          setLocalPermissionPrompt({
+            id: trackLocal.id,
+            label: trackLocal.label,
+          });
+          setError(
+            `Permission needed to access "${trackLocal.label}". Re-open the folder to resume playback.`,
+          );
+        } else if (domName === "NotReadableError" || domName === "NotFoundError") {
+          setError(
+            `Lost access to local file "${track.name}". Please re-select your local files or folder.`,
+          );
+        } else {
+          setError(`Failed to open local audio file "${track.name}".`);
+        }
         setIsPlaying(false);
       }
       return;
@@ -2278,11 +2374,31 @@ export default function Player() {
         (current && getTrackLocalSession(current)) ||
         activeAudioUrlRef.current
       ) {
-        if (audioRef.current.src && activeAudioUrlRef.current) {
+        if (
+          audioRef.current.src &&
+          activeAudioUrlRef.current &&
+          !audioRef.current.error &&
+          audioRef.current.readyState > 0
+        ) {
           ensureIosAudioGraph();
-          audioRef.current.play().catch(() => setIsPlaying(false));
+          audioRef.current.play().catch((err: unknown) => {
+            if ((err as { name?: string })?.name === "AbortError") return;
+            const resumeAt =
+              audioRef.current?.currentTime ||
+              pausedPositionRef.current ||
+              currentTime;
+            void playTrack(current, {
+              startTime: resumeAt,
+              forceFresh: Boolean(getTrackLocalSession(current)),
+            });
+          });
         } else {
-          void playTrack(current);
+          const resumeAt =
+            pausedPositionRef.current || audioRef.current.currentTime || currentTime;
+          void playTrack(current, {
+            startTime: resumeAt,
+            forceFresh: Boolean(getTrackLocalSession(current)),
+          });
         }
         return;
       }
@@ -2868,7 +2984,21 @@ export default function Player() {
   }
 
   function handleAudioError(): void {
+    if (!audioRef.current?.getAttribute("src")) return;
     if (current) {
+      const trackLocal = getTrackLocalSession(current);
+      if (
+        trackLocal &&
+        localReloadAttemptedForRef.current !== current.providerFileId
+      ) {
+        localReloadAttemptedForRef.current = current.providerFileId;
+        const resumeAt =
+          audioRef.current.currentTime ||
+          pausedPositionRef.current ||
+          currentTime;
+        void playTrack(current, { startTime: resumeAt, forceFresh: true });
+        return;
+      }
       void tryAudioFallback(current).then((ok) => {
         if (ok) return;
         setIsPlaying(false);
@@ -2882,7 +3012,8 @@ export default function Player() {
           setError("Google requires sign-in before this file can be streamed.");
         } else {
           setError(
-            `Could not play "${current.name}". The file codec may not be supported by this browser.`,
+            lastPlaybackFailureRef.current ||
+              `Could not play "${current.name}". The file codec may not be supported by this browser.`,
           );
         }
       });
@@ -6373,7 +6504,15 @@ export default function Player() {
                         : 0,
                     );
                     if (pendingSeekRef.current !== null) {
-                      event.currentTarget.currentTime = pendingSeekRef.current;
+                      const target =
+                        Number.isFinite(nextDuration) && nextDuration > 0
+                          ? Math.min(pendingSeekRef.current, Math.max(0, nextDuration - 0.1))
+                          : pendingSeekRef.current;
+                      try {
+                        event.currentTarget.currentTime = Math.max(0, target);
+                      } catch {
+                        // ignore seek failures on early metadata
+                      }
                       pendingSeekRef.current = null;
                     }
                   }}

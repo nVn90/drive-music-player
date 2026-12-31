@@ -23,7 +23,7 @@ export interface LocalLibrarySession {
   isFileOnly?: boolean;
   tracks: LocalTrackItem[];
   persisted: boolean;
-  getFile: (providerFileId: string) => Promise<File | null>;
+  getFile: (providerFileId: string, options?: { fresh?: boolean }) => Promise<File | null>;
 }
 
 export interface ExtractedLocalMetadata {
@@ -310,6 +310,56 @@ async function scanDirectoryHandle(
   return { tracks, fileHandles };
 }
 
+export async function isLocalFileReadable(file: File): Promise<boolean> {
+  if (file.size === 0) return false;
+  try {
+    await file.slice(0, Math.min(file.size, 64)).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function getIdbTrackFile(
+  libraryId: string,
+  providerFileId: string,
+): Promise<File | null> {
+  try {
+    const record = await getRecord(libraryId);
+    if (!record || record.kind !== 'idb') return null;
+    const match = record.tracks.find((t) => t.providerFileId === providerFileId);
+    return match?.file ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function getFsaHandleFile(
+  libraryId: string,
+  label: string,
+  dirHandle: FileSystemDirectoryHandle,
+  fileHandle: FileSystemFileHandle | undefined,
+  checkPermission: boolean,
+): Promise<File | null> {
+  const permHandle = dirHandle as PermissionCapableDirectoryHandle;
+  if (checkPermission && permHandle.queryPermission) {
+    const state = await permHandle.queryPermission({ mode: 'read' });
+    if (state !== 'granted') {
+      throw new LocalPermissionError(libraryId, label);
+    }
+  }
+  if (!fileHandle) return null;
+  try {
+    return await fileHandle.getFile();
+  } catch (err: unknown) {
+    const name = (err as { name?: string })?.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      throw new LocalPermissionError(libraryId, label);
+    }
+    throw err;
+  }
+}
+
 export async function openLocalDirectoryPicker(): Promise<LocalLibrarySession> {
   const picker = (window as DirectoryPickerWindow).showDirectoryPicker;
   if (!picker) {
@@ -341,10 +391,14 @@ export async function openLocalDirectoryPicker(): Promise<LocalLibrarySession> {
     isFileOnly: false,
     tracks,
     persisted,
-    getFile: async (providerFileId: string) => {
-      const fh = fileHandles.get(providerFileId);
-      return fh ? fh.getFile() : null;
-    },
+    getFile: async (providerFileId: string, options?: { fresh?: boolean }) =>
+      getFsaHandleFile(
+        id,
+        rootName,
+        handle,
+        fileHandles.get(providerFileId),
+        Boolean(options?.fresh),
+      ),
   };
 }
 
@@ -413,7 +467,20 @@ export async function openLocalFileList(fileList: FileList): Promise<LocalLibrar
     isFileOnly,
     tracks,
     persisted,
-    getFile: async (providerFileId: string) => fileMap.get(providerFileId) ?? null,
+    getFile: async (providerFileId: string, options?: { fresh?: boolean }) => {
+      const memFile = fileMap.get(providerFileId) ?? null;
+      if (!options?.fresh && memFile && (await isLocalFileReadable(memFile))) {
+        return memFile;
+      }
+      if (persisted) {
+        const storedFile = await getIdbTrackFile(id, providerFileId);
+        if (storedFile && (await isLocalFileReadable(storedFile))) {
+          fileMap.set(providerFileId, storedFile);
+          return storedFile;
+        }
+      }
+      return memFile;
+    },
   };
 }
 
@@ -471,10 +538,14 @@ export async function restoreSavedLocalLibrary(
       isFileOnly: false,
       tracks,
       persisted: true,
-      getFile: async (providerFileId: string) => {
-        const fh = fileHandles.get(providerFileId);
-        return fh ? fh.getFile() : null;
-      },
+      getFile: async (providerFileId: string, options?: { fresh?: boolean }) =>
+        getFsaHandleFile(
+          record.id,
+          record.label,
+          record.handle,
+          fileHandles.get(providerFileId),
+          Boolean(options?.fresh),
+        ),
     };
   }
 
@@ -498,7 +569,18 @@ export async function restoreSavedLocalLibrary(
       (record.id.startsWith('local-idb-files:') || record.label === 'Local Audio Files'),
     tracks,
     persisted: true,
-    getFile: async (providerFileId: string) => fileMap.get(providerFileId) ?? null,
+    getFile: async (providerFileId: string, options?: { fresh?: boolean }) => {
+      const memFile = fileMap.get(providerFileId) ?? null;
+      if (!options?.fresh && memFile && (await isLocalFileReadable(memFile))) {
+        return memFile;
+      }
+      const storedFile = await getIdbTrackFile(record.id, providerFileId);
+      if (storedFile && (await isLocalFileReadable(storedFile))) {
+        fileMap.set(providerFileId, storedFile);
+        return storedFile;
+      }
+      return memFile;
+    },
   };
 }
 
