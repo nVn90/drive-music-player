@@ -879,10 +879,12 @@ export default function Player() {
     localStorage.setItem(AUTO_LIBS_ORDER_KEY, JSON.stringify(order));
   }
 
-  /** Returns the user-visible display name for an auto-lib key. */
+  /** Returns the user-visible display name for an auto-lib key (leaf folder name only). */
   function libDisplayName(libKey: string): string {
     if (libKey === "__misc__") return customLibNames["__misc__"] ?? "Misc";
-    return customLibNames[libKey] ?? libKey;
+    if (customLibNames[libKey]) return customLibNames[libKey];
+    const parts = libKey.split("/").filter(Boolean);
+    return parts[parts.length - 1] ?? libKey;
   }
 
   function saveTrackOrder(nextOrder: string[], key = sourceKey): void {
@@ -2294,24 +2296,30 @@ export default function Player() {
 
   /**
    * Derive auto-libraries from track folderPaths.
-   * Each unique top-level folder name becomes one auto-library.
-   * Tracks at the root level (empty folderPath) become the "Misc" library,
-   * represented internally by the key "__misc__".
+   * Every unique folder that directly contains at least one song becomes a
+   * library entry (not just top-level/grandparent folders). Root-level tracks
+   * with an empty folderPath are grouped into "Misc" ("__misc__").
    */
   const autoLibraries = useMemo<string[]>(() => {
     if (!tracks.length) return [];
     const seen = new Set<string>();
     for (const track of tracks) {
-      const key = track.folderPath
-        ? track.folderPath.split("/")[0]
-        : "__misc__";
+      const key = track.folderPath ? track.folderPath : "__misc__";
       seen.add(key);
     }
-    // Sort: folders first (alphabetically), Misc last
+    // Sort by leaf folder display name (numeric, case-insensitive), Misc last
     return Array.from(seen).sort((a, b) => {
       if (a === "__misc__") return 1;
       if (b === "__misc__") return -1;
-      return a.localeCompare(b);
+      const nameA = a.split("/").filter(Boolean).pop() ?? a;
+      const nameB = b.split("/").filter(Boolean).pop() ?? b;
+      const cmp = nameA.localeCompare(nameB, undefined, {
+        numeric: true,
+        sensitivity: "base",
+      });
+      return cmp !== 0
+        ? cmp
+        : a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
     });
   }, [tracks]);
 
@@ -2334,10 +2342,6 @@ export default function Player() {
 
   const folderBasePrefix = useMemo<string | null>(() => {
     if (selectedView === "all") return "";
-    if (selectedView.startsWith("auto:")) {
-      const libKey = selectedView.slice(5);
-      return libKey === "__misc__" ? null : libKey;
-    }
     return null;
   }, [selectedView]);
 
@@ -2407,12 +2411,7 @@ export default function Player() {
       if (libKey === "__misc__") {
         sourceTracks = tracks.filter((track) => !track.folderPath);
       } else {
-        const folderFilter = selectedSubfolder || libKey;
-        sourceTracks = tracks.filter(
-          (track) =>
-            track.folderPath === folderFilter ||
-            track.folderPath?.startsWith(`${folderFilter}/`),
-        );
+        sourceTracks = tracks.filter((track) => track.folderPath === libKey);
       }
     } else if (selectedView === "all" && selectedSubfolder) {
       sourceTracks = tracks.filter(
@@ -3504,11 +3503,8 @@ export default function Player() {
                             const count =
                               libKey === "__misc__"
                                 ? tracks.filter((t) => !t.folderPath).length
-                                : tracks.filter(
-                                    (t) =>
-                                      t.folderPath === libKey ||
-                                      t.folderPath?.startsWith(`${libKey}/`),
-                                  ).length;
+                                : tracks.filter((t) => t.folderPath === libKey)
+                                    .length;
                             const isSelected = selectedView === viewKey;
                             const isRenaming = renamingId === `auto:${libKey}`;
                             const optionsOpen =
@@ -3658,7 +3654,14 @@ export default function Player() {
                                         }
                                       />
                                     </span>
-                                    <span className="auto-lib-name">
+                                    <span
+                                      className="auto-lib-name"
+                                      title={
+                                        libKey === "__misc__"
+                                          ? "Root folder"
+                                          : libKey
+                                      }
+                                    >
                                       {displayName}
                                     </span>
                                     <b>{count}</b>
