@@ -33,7 +33,10 @@ import {
   OwnifyEcosystemDrawer,
   type EcosystemTab,
 } from "./components/OwnifyEcosystemDrawer";
-import { getStoredOwnifyToken } from "./services/ownifyApi";
+import {
+  createOwnifyApi,
+  getStoredOwnifyToken,
+} from "./services/ownifyApi";
 
 // __API_BASE__ is injected at build time by Vite (see vite.config.ts).
 // In development the Vite proxy forwards /api → http://localhost:4000.
@@ -269,6 +272,12 @@ interface Track {
   trackSourceId?: string;
   /** Local offline session id when one or more local folders are merged. */
   localSessionId?: string;
+  /** Ownify unified track id when synced from a remote Desktop Agent PC. */
+  remoteUnifiedTrackId?: string;
+  /** SourceFileRef id bound to the remote Desktop Agent PC. */
+  remoteSourceRefId?: string;
+  /** Friendly display name of the owning remote Desktop Agent PC. */
+  remoteDeviceName?: string;
   name: string;
   size: number;
   mimeType: string;
@@ -434,6 +443,8 @@ export default function Player() {
   const [loadedSources, setLoadedSources] = useState<LoadedSourceEntry[]>([]);
   const [showAddSourceModal, setShowAddSourceModal] = useState(false);
   const pendingRemoteStreamRef = useRef<string | null>(null);
+  const ownifyApi = useMemo(() => createOwnifyApi(API_BASE), []);
+  const [remotePcTrackCount, setRemotePcTrackCount] = useState(0);
   const [showEcosystemDrawer, setShowEcosystemDrawer] = useState(false);
   const [ecosystemTab, setEcosystemTab] = useState<EcosystemTab>("account");
   const [recentTrackIds, setRecentTrackIds] = useState<string[]>(() => {
@@ -1345,6 +1356,19 @@ export default function Player() {
       return () => {
         cancelled = true;
       };
+    }
+
+    if (current.remoteUnifiedTrackId) {
+      setCurrentMetadata(
+        sanitizeMetadata({
+          title: trackTitleWithoutExt(current.name),
+          artist: current.remoteDeviceName
+            ? `Streaming from ${current.remoteDeviceName}`
+            : "Remote PC",
+          format: current.name.split(".").pop()?.toUpperCase(),
+        } as Metadata),
+      );
+      return;
     }
 
     const trackSid = getTrackSourceId(current);
@@ -2704,6 +2728,38 @@ export default function Player() {
     const trackLocal = getTrackLocalSession(track);
     const remoteFileId = getTrackRemoteFileId(track);
 
+    if (track.remoteUnifiedTrackId) {
+      try {
+        const resolved = await ownifyApi.resolvePlayback(
+          track.remoteUnifiedTrackId,
+          track.remoteSourceRefId,
+        );
+        if (attempt !== playbackAttemptRef.current) return;
+        const url = resolved.relayUrl || resolved.streamUrl;
+        if (!url) {
+          throw new Error("Remote stream URL unavailable for this track.");
+        }
+        const audio = audioRef.current;
+        if (activeAudioUrlRef.current) {
+          URL.revokeObjectURL(activeAudioUrlRef.current);
+          activeAudioUrlRef.current = null;
+        }
+        audio.src = url;
+        audio.playbackRate = playbackRate;
+        audio.volume = isMuted ? 0 : volume;
+        audio.load();
+        await audio.play();
+        if (attempt === playbackAttemptRef.current) setIsPlaying(true);
+      } catch (err) {
+        if (attempt !== playbackAttemptRef.current) return;
+        setError(
+          `Could not stream from ${track.remoteDeviceName || "remote PC"}: ${(err as Error).message}`,
+        );
+        setIsPlaying(false);
+      }
+      return;
+    }
+
     if (trackLocal) {
       try {
         let file = await trackLocal.getFile(remoteFileId, {
@@ -2877,6 +2933,7 @@ export default function Player() {
     : currentMetadata?.hasArt &&
         current &&
         !getTrackLocalSession(current) &&
+        !current.remoteUnifiedTrackId &&
         getTrackSourceId(current)
       ? `${API_BASE}/sources/${getTrackSourceId(current)}/art/${encodeURIComponent(getTrackRemoteFileId(current))}`
       : null;
@@ -3271,8 +3328,12 @@ export default function Player() {
         );
     } else if (selectedView === "local")
       sourceTracks = tracks.filter((track) => Boolean(track.localSessionId));
+    else if (selectedView === "remote")
+      sourceTracks = tracks.filter((track) => Boolean(track.remoteUnifiedTrackId));
     else if (selectedView === "drive")
-      sourceTracks = tracks.filter((track) => !track.localSessionId);
+      sourceTracks = tracks.filter(
+        (track) => !track.localSessionId && !track.remoteUnifiedTrackId,
+      );
     else if (selectedView.startsWith("auto:")) {
       const libKey = selectedView.slice(5);
       if (libKey === "__misc__") {
@@ -3409,6 +3470,7 @@ export default function Player() {
     if (selectedView === "liked") return "Liked songs";
     if (selectedView === "recent") return "Recently played";
     if (selectedView === "local") return "Local music";
+    if (selectedView === "remote") return "Remote PCs";
     if (selectedView === "drive") return "Google Drive";
     if (selectedView === "all") return "All songs";
     if (selectedView === "auto:__misc__") return "Misc";
@@ -3712,6 +3774,89 @@ export default function Player() {
     }
   }
 
+  async function syncRemotePcLibraryIntoPlayer(options?: {
+    openPlayer?: boolean;
+  }): Promise<number> {
+    if (!getStoredOwnifyToken()) {
+      setRemotePcTrackCount(0);
+      return 0;
+    }
+    try {
+      const [devRes, trkRes] = await Promise.all([
+        ownifyApi.listDevices(),
+        ownifyApi.listUnifiedTracks({ provider: "remote-desktop", limit: 200 }),
+      ]);
+      const devMap = new Map(devRes.devices.map((d) => [d.id, d]));
+      const remoteTracks: Track[] = [];
+      const sourceCounts = new Map<string, { id: string; label: string; count: number }>();
+
+      for (const trk of trkRes.items) {
+        const ref = trk.sources.find((s) => s.provider === "remote-desktop");
+        if (!ref) continue;
+        const dev = ref.sourceDeviceId ? devMap.get(ref.sourceDeviceId) : undefined;
+        if (dev?.revokedAt) continue;
+        const devName = dev?.name || "Remote PC";
+        const folderPath = ref.folderPath ? `${devName}/${ref.folderPath}` : devName;
+        const trackId = `remote:${trk.id}`;
+        remoteTracks.push({
+          providerFileId: trackId,
+          remoteFileId: ref.externalFileId,
+          remoteUnifiedTrackId: trk.id,
+          remoteSourceRefId: ref.id,
+          remoteDeviceName: devName,
+          name: ref.fileName || trk.title,
+          size: ref.size || 0,
+          mimeType: ref.mimeType || "audio/mpeg",
+          folderPath,
+        });
+        const existing = sourceCounts.get(ref.sourceId);
+        if (existing) existing.count += 1;
+        else sourceCounts.set(ref.sourceId, { id: `remote-src:${ref.sourceId}`, label: devName, count: 1 });
+      }
+
+      setRemotePcTrackCount(remoteTracks.length);
+
+      setTracks((prev) => {
+        const nonRemote = prev.filter((t) => !t.remoteUnifiedTrackId);
+        const merged = [...nonRemote, ...remoteTracks];
+        tracksRef.current = merged;
+        return merged;
+      });
+
+      if (remoteTracks.length > 0) {
+        setLoadedSources((prev) => {
+          const nonRemote = prev.filter((s) => !s.id.startsWith("remote-src:"));
+          const remoteEntries: LoadedSourceEntry[] = Array.from(sourceCounts.values()).map((sc) => ({
+            id: sc.id,
+            kind: "remote",
+            label: sc.label,
+            key: sc.id,
+            trackCount: sc.count,
+          }));
+          const merged = [...nonRemote, ...remoteEntries];
+          loadedSourcesRef.current = merged;
+          return merged;
+        });
+
+        if (options?.openPlayer) {
+          setSourceId((prev) => prev || "ownify-remote");
+          setSourceKey((prev) => prev || "ownify-remote");
+          setSelectedView("all");
+          navigate("/player");
+        }
+      }
+
+      return remoteTracks.length;
+    } catch {
+      return 0;
+    }
+  }
+
+  useEffect(() => {
+    void syncRemotePcLibraryIntoPlayer();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     if (!sourceId || !pendingRemoteStreamRef.current || !audioRef.current) return;
     const url = pendingRemoteStreamRef.current;
@@ -3854,6 +3999,24 @@ export default function Player() {
                         Account
                       </button>
                     </div>
+
+                    {remotePcTrackCount > 0 && (
+                      <button
+                        type="button"
+                        className="primary-button"
+                        style={{ width: "100%", justifyContent: "center", marginBottom: 10 }}
+                        onClick={() => {
+                          setSourceId((prev) => prev || "ownify-remote");
+                          setSourceKey((prev) => prev || "ownify-remote");
+                          setSelectedView("all");
+                          navigate("/player");
+                        }}
+                      >
+                        <i className="fa-solid fa-desktop" aria-hidden="true" />
+                        <span>Open Remote PC Library ({remotePcTrackCount} songs)</span>
+                        <i className="fa-solid fa-arrow-right" aria-hidden="true" />
+                      </button>
+                    )}
 
                     {!isOnline && (
                       <div
@@ -4493,8 +4656,24 @@ export default function Player() {
                           <i className="fa-brands fa-google-drive" />
                         </span>
                         <span>Google Drive</span>
-                        <b>{tracks.filter((t) => !t.localSessionId).length}</b>
+                        <b>{tracks.filter((t) => !t.localSessionId && !t.remoteUnifiedTrackId).length}</b>
                       </button>
+                      {remotePcTrackCount > 0 && (
+                        <button
+                          className={`playlist-item ${selectedView === "remote" ? "selected" : ""}`}
+                          onClick={() => {
+                            setSelectedView("remote");
+                            setMobileSidebarOpen(false);
+                            void syncRemotePcLibraryIntoPlayer();
+                          }}
+                        >
+                          <span className="playlist-cover cover-blue">
+                            <i className="fa-solid fa-desktop" />
+                          </span>
+                          <span>Remote PCs</span>
+                          <b>{remotePcTrackCount}</b>
+                        </button>
+                      )}
 
                       {/* ── Auto-libraries ── */}
                       <div className="sidebar-sublabel-row">
@@ -8008,10 +8187,16 @@ export default function Player() {
           setAuthRequired(false);
           setDriveSheetMode("choose");
         }}
+        onUserChange={(nextUser) => {
+          if (nextUser) void syncRemotePcLibraryIntoPlayer();
+          else setRemotePcTrackCount(0);
+        }}
         onAddLocalSource={() => void handlePickLocalFolder(true)}
         onPlayRemoteTrack={(remoteTrack) => {
+          void syncRemotePcLibraryIntoPlayer();
           const fakeTrack: Track = {
-            providerFileId: remoteTrack.id,
+            providerFileId: `remote:${remoteTrack.id}`,
+            remoteUnifiedTrackId: remoteTrack.id,
             name: remoteTrack.name,
             size: remoteTrack.size,
             mimeType: remoteTrack.mimeType,
