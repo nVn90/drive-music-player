@@ -52,7 +52,10 @@ interface StoredFsaLibrary {
 }
 
 interface StoredIdbTrack extends LocalTrackItem {
-  file: File;
+  /** Legacy raw File handle (may become unreadable after iOS PWA restart). */
+  file?: File;
+  /** Owned audio bytes stored in IndexedDB so playback survives iOS PWA restarts. */
+  data?: ArrayBuffer;
 }
 
 interface StoredIdbLibrary {
@@ -203,8 +206,18 @@ async function putRecord(record: StoredLibraryRecord): Promise<boolean> {
     return await new Promise<boolean>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put(record);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save offline library'));
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error ?? new Error('Failed to save offline library'));
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error ?? new Error('Failed to save offline library'));
+      };
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'QuotaExceededError') {
@@ -222,6 +235,9 @@ async function getRecord(id: string): Promise<StoredLibraryRecord | undefined> {
     const req = tx.objectStore(STORE_NAME).get(id);
     req.onsuccess = () => resolve(req.result as StoredLibraryRecord | undefined);
     req.onerror = () => reject(req.error ?? new Error('Failed to read offline library'));
+    tx.oncomplete = () => db.close();
+    tx.onerror = () => db.close();
+    tx.onabort = () => db.close();
   });
 }
 
@@ -233,6 +249,9 @@ export async function listSavedLocalLibraries(): Promise<SavedLocalLibraryMeta[]
       const req = tx.objectStore(STORE_NAME).getAll();
       req.onsuccess = () => resolve((req.result as StoredLibraryRecord[]) ?? []);
       req.onerror = () => reject(req.error ?? new Error('Failed to list offline libraries'));
+      tx.oncomplete = () => db.close();
+      tx.onerror = () => db.close();
+      tx.onabort = () => db.close();
     });
     return records
       .map(({ id, label, kind, trackCount, savedAt }) => ({
@@ -253,8 +272,18 @@ export async function removeSavedLocalLibrary(id: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     tx.objectStore(STORE_NAME).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('Failed to remove offline library'));
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error('Failed to remove offline library'));
+    };
+    tx.onabort = () => {
+      db.close();
+      reject(tx.error ?? new Error('Failed to remove offline library'));
+    };
   });
 }
 
@@ -320,6 +349,23 @@ export async function isLocalFileReadable(file: File): Promise<boolean> {
   }
 }
 
+function materializeStoredTrackFile(match: StoredIdbTrack): File | null {
+  if (match.data instanceof ArrayBuffer && match.data.byteLength > 0) {
+    return new File([match.data], match.name, {
+      type: match.mimeType || resolveMimeType(match.name),
+    });
+  }
+  if (match.file instanceof File) {
+    return match.file;
+  }
+  if (match.file && typeof (match.file as Blob).slice === 'function') {
+    return new File([match.file], match.name, {
+      type: match.mimeType || (match.file as Blob).type || resolveMimeType(match.name),
+    });
+  }
+  return null;
+}
+
 async function getIdbTrackFile(
   libraryId: string,
   providerFileId: string,
@@ -328,7 +374,8 @@ async function getIdbTrackFile(
     const record = await getRecord(libraryId);
     if (!record || record.kind !== 'idb') return null;
     const match = record.tracks.find((t) => t.providerFileId === providerFileId);
-    return match?.file ?? null;
+    if (!match) return null;
+    return materializeStoredTrackFile(match);
   } catch {
     return null;
   }
@@ -431,14 +478,25 @@ export async function openLocalFileList(fileList: FileList): Promise<LocalLibrar
     const providerFileId = isFileOnly ? `${id}/${relInsideRoot}` : `${rootName}/${relInsideRoot}`;
     const mimeType = resolveMimeType(file.name, file.type);
 
-    fileMap.set(providerFileId, file);
+    // Copy into an owned ArrayBuffer so WebKit / iOS Safari persists real bytes
+    // in IndexedDB instead of a temporary <input type="file"> reference that
+    // becomes unreadable once the PWA is swiped away and reopened.
+    let data: ArrayBuffer | undefined;
+    try {
+      data = await file.arrayBuffer();
+    } catch {
+      data = undefined;
+    }
+
+    const size = data ? data.byteLength : file.size;
+    fileMap.set(providerFileId, data ? new File([data], file.name, { type: mimeType }) : file);
     storedTracks.push({
       providerFileId,
       name: file.name,
-      size: file.size,
+      size,
       mimeType,
       folderPath,
-      file,
+      ...(data ? { data } : { file }),
     });
   }
 
@@ -448,7 +506,7 @@ export async function openLocalFileList(fileList: FileList): Promise<LocalLibrar
     return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
   });
 
-  const tracks: LocalTrackItem[] = storedTracks.map(({ file: _file, ...meta }) => meta);
+  const tracks: LocalTrackItem[] = storedTracks.map(({ file: _file, data: _data, ...meta }) => meta);
 
   const persisted = await putRecord({
     id,
@@ -460,6 +518,12 @@ export async function openLocalFileList(fileList: FileList): Promise<LocalLibrar
     tracks: storedTracks,
   });
 
+  // Release duplicated in-memory File/ArrayBuffer copies once safely stored in IndexedDB
+  // so large libraries don't bloat mobile Safari RAM.
+  if (persisted) {
+    fileMap.clear();
+  }
+
   return {
     id,
     label: rootName,
@@ -468,16 +532,15 @@ export async function openLocalFileList(fileList: FileList): Promise<LocalLibrar
     tracks,
     persisted,
     getFile: async (providerFileId: string, options?: { fresh?: boolean }) => {
-      const memFile = fileMap.get(providerFileId) ?? null;
-      if (!options?.fresh && memFile && (await isLocalFileReadable(memFile))) {
-        return memFile;
-      }
       if (persisted) {
         const storedFile = await getIdbTrackFile(id, providerFileId);
         if (storedFile && (await isLocalFileReadable(storedFile))) {
-          fileMap.set(providerFileId, storedFile);
           return storedFile;
         }
+      }
+      const memFile = fileMap.get(providerFileId) ?? null;
+      if (!options?.fresh && memFile && (await isLocalFileReadable(memFile))) {
+        return memFile;
       }
       return memFile;
     },
@@ -549,16 +612,7 @@ export async function restoreSavedLocalLibrary(
     };
   }
 
-  const fileMap = new Map<string, File>();
-  const tracks: LocalTrackItem[] = record.tracks.map(({ file, ...meta }) => {
-    fileMap.set(meta.providerFileId, file);
-    return meta;
-  });
-
-  await putRecord({
-    ...record,
-    savedAt: Date.now(),
-  });
+  const tracks: LocalTrackItem[] = record.tracks.map(({ file: _file, data: _data, ...meta }) => meta);
 
   return {
     id: record.id,
@@ -569,17 +623,8 @@ export async function restoreSavedLocalLibrary(
       (record.id.startsWith('local-idb-files:') || record.label === 'Local Audio Files'),
     tracks,
     persisted: true,
-    getFile: async (providerFileId: string, options?: { fresh?: boolean }) => {
-      const memFile = fileMap.get(providerFileId) ?? null;
-      if (!options?.fresh && memFile && (await isLocalFileReadable(memFile))) {
-        return memFile;
-      }
-      const storedFile = await getIdbTrackFile(record.id, providerFileId);
-      if (storedFile && (await isLocalFileReadable(storedFile))) {
-        fileMap.set(providerFileId, storedFile);
-        return storedFile;
-      }
-      return memFile;
+    getFile: async (providerFileId: string, _options?: { fresh?: boolean }) => {
+      return getIdbTrackFile(record.id, providerFileId);
     },
   };
 }
