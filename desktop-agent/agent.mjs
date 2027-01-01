@@ -130,6 +130,9 @@ export class OwnifyDesktopAgent {
 
   connect() {
     if (this.stopped) return;
+    const safeUrl = new URL(this.getWsUrl());
+    safeUrl.searchParams.delete('token');
+    console.log(`[ownify-agent] connecting to ${safeUrl.toString()}...`);
     const ws = new globalThis.WebSocket(this.getWsUrl());
     this.ws = ws;
 
@@ -137,7 +140,7 @@ export class OwnifyDesktopAgent {
       this.reconnectDelayMs = INITIAL_RECONNECT_MS;
       this.startHeartbeat();
       void this.syncMetadata().catch((err) => {
-        console.warn('[ownify-agent] initial metadata sync warning:', err.message);
+        console.warn('[ownify-agent] metadata sync warning:', err.message);
       });
     });
 
@@ -166,11 +169,15 @@ export class OwnifyDesktopAgent {
         this.stopped = true;
         return;
       }
+      console.warn(
+        `[ownify-agent] connection closed (code=${event.code}${event.reason ? `, reason=${event.reason}` : ''}). Reconnecting...`
+      );
       this.scheduleReconnect();
     });
 
-    ws.addEventListener('error', () => {
-      // Close handler schedules exponential backoff reconnect
+    ws.addEventListener('error', (event) => {
+      const msg = event?.message || event?.error?.message || 'WebSocket connection failed';
+      console.warn(`[ownify-agent] connection error: ${msg}`);
     });
   }
 
@@ -231,7 +238,6 @@ export class OwnifyDesktopAgent {
         this.ws.send(JSON.stringify({ type: 'heartbeat' }));
       }
     }, HEARTBEAT_INTERVAL_MS);
-    if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
   }
 
   stopHeartbeat() {
@@ -246,11 +252,11 @@ export class OwnifyDesktopAgent {
     const jitter = Math.floor(Math.random() * 400);
     const delay = Math.min(this.reconnectDelayMs + jitter, MAX_RECONNECT_MS);
     this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_MS);
+    console.log(`[ownify-agent] retrying in ${Math.round(delay / 1000)}s...`);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
     }, delay);
-    if (typeof this.reconnectTimer.unref === 'function') this.reconnectTimer.unref();
   }
 
   stop() {
