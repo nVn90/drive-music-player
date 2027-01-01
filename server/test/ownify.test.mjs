@@ -495,6 +495,12 @@ test('api: end-to-end Ownify auth, devices, library, sync, playback & unauthoriz
   assert.ok(syncRes.json.playlists.length >= 1);
   assert.ok(syncRes.json.cursor >= 1);
 
+  // Clear user library keeps account intact & isolates from other users
+  const clearRes = await api('/library/clear', { method: 'POST', token });
+  assert.equal(clearRes.status, 200);
+  assert.equal(clearRes.json.clearedTracks, 1);
+  assert.equal((await api('/library/tracks', { token })).json.total, 0);
+
   // Revoke device & logout
   assert.equal((await api(`/devices/${deviceId}/revoke`, { method: 'POST', token })).status, 200);
   assert.equal((await api('/auth/logout', { method: 'POST', token })).status, 200);

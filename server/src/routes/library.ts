@@ -66,6 +66,21 @@ libraryRouter.get('/tracks/:id', requireAuth, (req: AuthenticatedRequest, res: R
   res.json({ track });
 });
 
+// POST /api/library/clear
+// Removes all synced sources, tracks, and file references for the signed-in
+// user so they can start over cleanly (never deletes original audio files).
+libraryRouter.post('/clear', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const { includeHistory = true, includeRevokedDevices = true } = (req.body ?? {}) as {
+    includeHistory?: boolean;
+    includeRevokedDevices?: boolean;
+  };
+  const result = ownifyStore.clearUserLibrary(req.ownifyUser!.id, {
+    includeHistory: Boolean(includeHistory),
+    includeRevokedDevices: Boolean(includeRevokedDevices),
+  });
+  res.json({ ok: true, ...result });
+});
+
 // ── Managed Sources (/api/library/sources/*) ─────────────────────────────────
 // Separate prefix from legacy /api/sources so existing unauthenticated/legacy
 // playback endpoints stay 100% backward-compatible.

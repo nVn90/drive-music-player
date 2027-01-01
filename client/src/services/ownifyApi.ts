@@ -236,6 +236,17 @@ export function createOwnifyApi(apiBase: string) {
         method: 'POST',
       });
     },
+    clearLibrary(options?: { includeHistory?: boolean; includeRevokedDevices?: boolean }) {
+      return request<{
+        ok: boolean;
+        clearedSources: number;
+        clearedTracks: number;
+        clearedRefs: number;
+      }>('/library/clear', {
+        method: 'POST',
+        body: JSON.stringify(options ?? { includeHistory: true, includeRevokedDevices: true }),
+      });
+    },
     resolvePlayback(trackId: string, preferredSourceRefId?: string) {
       return request<{
         sessionId: string;

@@ -8318,6 +8318,27 @@ export default function Player() {
           }
         }}
         onAddLocalSource={() => void handlePickLocalFolder(true)}
+        onClearLibrary={() => {
+          setRemotePcTrackCount(0);
+          setTracks([]);
+          tracksRef.current = [];
+          setLoadedSources([]);
+          loadedSourcesRef.current = [];
+          setCurrent(null);
+          setIsPlaying(false);
+          setRecentTrackIds([]);
+          try {
+            localStorage.removeItem(RECENT_TRACKS_KEY);
+          } catch {
+            // ignore storage errors
+          }
+          clearPersistedSources();
+          if (audioRef.current) {
+            audioRef.current.pause();
+            audioRef.current.removeAttribute("src");
+            audioRef.current.load();
+          }
+        }}
         onPlayRemoteTrack={(remoteTrack) => {
           void syncRemotePcLibraryIntoPlayer();
           const fakeTrack: Track = {

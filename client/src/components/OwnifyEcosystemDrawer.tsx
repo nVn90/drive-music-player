@@ -14,6 +14,7 @@ import {
   type OwnifyUser,
 } from '../services/ownifyApi';
 import { availabilityLabel } from '../providers/musicSource';
+import { resetAutoSyncState } from '../services/autoSync';
 import {
   isTauriDesktop,
   nativeAddApprovedFolder,
@@ -61,6 +62,7 @@ interface OwnifyEcosystemDrawerProps {
   onClose: () => void;
   onConnectDrive: () => void;
   onAddLocalSource: () => void;
+  onClearLibrary?: () => void;
   onPlayRemoteTrack?: (track: {
     id: string;
     name: string;
@@ -96,6 +98,7 @@ export function OwnifyEcosystemDrawer({
   onClose,
   onConnectDrive,
   onAddLocalSource,
+  onClearLibrary,
   onPlayRemoteTrack,
   onUserChange,
 }: OwnifyEcosystemDrawerProps) {
@@ -566,6 +569,37 @@ export function OwnifyEcosystemDrawer({
     }
   }
 
+  async function handleClearSyncedLibrary(): Promise<void> {
+    if (!user) return;
+    const confirmed = window.confirm(
+      'Clear all synced songs, sources, and revoked devices from your Ownify library? Your original files on disk and Google Drive will NOT be deleted.'
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const res = await api.clearLibrary({
+        includeHistory: true,
+        includeRevokedDevices: true,
+      });
+      resetAutoSyncState();
+      setUnifiedTracks([]);
+      setUnifiedTotal(0);
+      setSources([]);
+      setLibrarySourceFilter('');
+      onClearLibrary?.();
+      await refreshAccountState();
+      setStatusMessage(
+        `Cleared ${res.clearedTracks} synced track(s) and ${res.clearedSources} source(s). You can now start fresh.`
+      );
+    } catch (err) {
+      setErrorMessage((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleDisconnectSource(sourceId: string): Promise<void> {
     setBusy(true);
     setErrorMessage(null);
@@ -829,6 +863,16 @@ export function OwnifyEcosystemDrawer({
                     >
                       <i className="fa-solid fa-rotate" style={{ marginRight: 6 }} aria-hidden="true" />
                       Refresh
+                    </button>
+                    <button
+                      type="button"
+                      className="modal-btn-cancel"
+                      style={{ color: '#ff8a7a', borderColor: 'rgba(255,125,110,0.35)' }}
+                      disabled={busy || (unifiedTotal === 0 && sources.length === 0)}
+                      onClick={() => void handleClearSyncedLibrary()}
+                    >
+                      <i className="fa-solid fa-trash" style={{ marginRight: 6 }} aria-hidden="true" />
+                      Clear all
                     </button>
                   </div>
 
@@ -1427,6 +1471,39 @@ export function OwnifyEcosystemDrawer({
                   folders continue working offline without signing into Ownify.
                 </p>
               </div>
+              {user && (
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    background: 'rgba(255,125,110,0.08)',
+                    border: '1px solid rgba(255,125,110,0.25)',
+                    display: 'grid',
+                    gap: 8,
+                  }}
+                >
+                  <strong style={{ color: '#ff8a7a' }}>Start over / Clear library</strong>
+                  <p style={{ margin: 0, fontSize: 12, color: '#c8ccc3' }}>
+                    Removes all synced tracks, old/stale sources, and revoked devices from your
+                    Ownify account so you can re-add folders cleanly. Original files on your PC and
+                    Google Drive are never deleted.
+                  </p>
+                  <button
+                    type="button"
+                    className="modal-btn-cancel"
+                    style={{
+                      width: 'fit-content',
+                      color: '#ff8a7a',
+                      borderColor: 'rgba(255,125,110,0.4)',
+                    }}
+                    disabled={busy}
+                    onClick={() => void handleClearSyncedLibrary()}
+                  >
+                    <i className="fa-solid fa-trash" style={{ marginRight: 6 }} aria-hidden="true" />
+                    Clear synced library
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

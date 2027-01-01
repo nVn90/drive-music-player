@@ -860,6 +860,57 @@ export class OwnifyStore {
     return true;
   }
 
+  /**
+   * Clears all synced sources, track records, and source file references for a
+   * single user so they can start over cleanly without touching their account,
+   * original audio files, or any other user's data.
+   */
+  clearUserLibrary(
+    userId: string,
+    options?: { includeHistory?: boolean; includeRevokedDevices?: boolean }
+  ): { clearedSources: number; clearedTracks: number; clearedRefs: number } {
+    const now = Date.now();
+    let clearedSources = 0;
+    let clearedTracks = 0;
+    let clearedRefs = 0;
+
+    for (const [id, src] of this.sources.entries()) {
+      if (src.userId === userId) {
+        this.sources.delete(id);
+        clearedSources += 1;
+      }
+    }
+    for (const [id, ref] of this.sourceRefs.entries()) {
+      if (ref.userId === userId) {
+        this.sourceRefs.delete(id);
+        clearedRefs += 1;
+      }
+    }
+    for (const [id, trk] of this.tracks.entries()) {
+      if (trk.userId === userId) {
+        this.tracks.delete(id);
+        clearedTracks += 1;
+      }
+    }
+    for (const [id, ps] of this.playbackSessions.entries()) {
+      if (ps.userId === userId) {
+        this.playbackSessions.delete(id);
+      }
+    }
+    if (options?.includeHistory) {
+      this.historyByUser.delete(userId);
+    }
+    if (options?.includeRevokedDevices) {
+      for (const [id, dev] of this.devices.entries()) {
+        if (dev.userId === userId && dev.revokedAt) {
+          this.devices.delete(id);
+        }
+      }
+    }
+    this.recordSync(userId, 'source', 'library_clear', 'delete', now);
+    return { clearedSources, clearedTracks, clearedRefs };
+  }
+
   // ── Unified Tracks & Duplicate Detection ───────────────────────────────────
 
   upsertSourceTracks(
