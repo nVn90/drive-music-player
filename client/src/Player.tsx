@@ -48,6 +48,7 @@ const REMOVED_AUTO_LIBS_KEY = "cloudsound.removed-auto-libs";
 const CUSTOM_LIB_NAMES_KEY = "cloudsound.custom-lib-names";
 const AUTO_LIBS_ORDER_KEY = "cloudsound.auto-libs-order";
 const ACTIVE_SOURCE_KEY = "cloudsound.active-source";
+const ACTIVE_SOURCES_KEY = "cloudsound.active-sources";
 const LAST_SOURCE_ID_KEY = "cloudsound.last-source-id";
 const LAST_CACHED_TRACK_KEY = "cloudsound.last-cached-track";
 const LAST_PLAYBACK_STATE_KEY = "cloudsound.last-playback-state";
@@ -57,6 +58,109 @@ const VOLUME_KEY = "cloudsound.volume";
 const SHOW_BANNER_KEY = "cloudsound.show-banner";
 const DEFAULT_VOLUME = 0.2;
 const PLAYBACK_SAVE_INTERVAL_MS = 2000;
+
+interface PersistedSourceRef {
+  kind: "local" | "remote";
+  key: string;
+  sourceId?: string;
+}
+
+function isLocalSourceKey(key: string): boolean {
+  return key.startsWith("local-fsa:") || key.startsWith("local-idb");
+}
+
+function readPersistedSources(): PersistedSourceRef[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(ACTIVE_SOURCES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        const seen = new Set<string>();
+        const cleaned: PersistedSourceRef[] = [];
+        for (const item of parsed) {
+          if (!item || typeof item !== "object") continue;
+          const ref = item as Partial<PersistedSourceRef>;
+          if (typeof ref.key !== "string" || !ref.key.trim()) continue;
+          const key = ref.key.trim();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const kind: "local" | "remote" =
+            ref.kind === "local" || isLocalSourceKey(key) ? "local" : "remote";
+          cleaned.push({
+            kind,
+            key,
+            sourceId:
+              kind === "remote" && typeof ref.sourceId === "string" && ref.sourceId
+                ? ref.sourceId
+                : undefined,
+          });
+        }
+        if (cleaned.length > 0) return cleaned;
+      }
+    }
+  } catch {
+    // fall back to legacy single-source keys
+  }
+  const legacyActive = localStorage.getItem(ACTIVE_SOURCE_KEY);
+  if (!legacyActive) return [];
+  const kind: "local" | "remote" = isLocalSourceKey(legacyActive)
+    ? "local"
+    : "remote";
+  const legacySourceId =
+    kind === "remote"
+      ? localStorage.getItem(LAST_SOURCE_ID_KEY) ?? undefined
+      : undefined;
+  return [{ kind, key: legacyActive, sourceId: legacySourceId }];
+}
+
+function writePersistedSourceRefs(refs: PersistedSourceRef[]): void {
+  if (typeof window === "undefined") return;
+  const seen = new Set<string>();
+  const deduped: PersistedSourceRef[] = [];
+  for (const ref of refs) {
+    if (!ref.key || seen.has(ref.key)) continue;
+    seen.add(ref.key);
+    deduped.push(ref);
+  }
+  try {
+    if (deduped.length === 0) {
+      localStorage.removeItem(ACTIVE_SOURCES_KEY);
+      localStorage.removeItem(ACTIVE_SOURCE_KEY);
+      localStorage.removeItem(LAST_SOURCE_ID_KEY);
+      return;
+    }
+    localStorage.setItem(ACTIVE_SOURCES_KEY, JSON.stringify(deduped));
+    localStorage.setItem(ACTIVE_SOURCE_KEY, deduped[0].key);
+    const firstRemote = deduped.find((r) => r.kind === "remote" && r.sourceId);
+    if (firstRemote?.sourceId) {
+      localStorage.setItem(LAST_SOURCE_ID_KEY, firstRemote.sourceId);
+    } else {
+      localStorage.removeItem(LAST_SOURCE_ID_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function writePersistedSources(entries: LoadedSourceEntry[]): void {
+  writePersistedSourceRefs(
+    entries.map((entry) => ({
+      kind: entry.kind,
+      key: entry.key || entry.id,
+      sourceId: entry.kind === "remote" ? entry.id : undefined,
+    })),
+  );
+}
+
+function clearPersistedSources(): void {
+  writePersistedSourceRefs([]);
+}
+
+function removePersistedSourceByKey(targetKey: string): void {
+  const next = readPersistedSources().filter((r) => r.key !== targetKey);
+  writePersistedSourceRefs(next);
+}
 
 interface PersistedPlaybackState {
   sourceKey: string;
@@ -506,83 +610,140 @@ export default function Player() {
 
   useEffect(() => {
     void refreshSavedLocalLibraries();
-    const active = localStorage.getItem(ACTIVE_SOURCE_KEY);
+    const savedSources = readPersistedSources();
     const savedRefreshToken =
       localStorage.getItem(REFRESH_TOKEN_KEY) ?? undefined;
-    if (
-      active &&
-      (active.startsWith("local-fsa:") || active.startsWith("local-idb"))
-    ) {
-      restoreSavedLocalLibrary(active, false)
-        .then((session) => {
-          activateLocalSession(session);
-        })
-        .catch((err: unknown) => {
-          if (err instanceof LocalPermissionError) {
-            setLocalPermissionPrompt({ id: err.libraryId, label: err.label });
-          } else {
-            localStorage.removeItem(ACTIVE_SOURCE_KEY);
-          }
-        })
-        .finally(() => {
-          setIsInitializing(false);
-        });
-    } else if (active) {
-      const cachedSourceId = localStorage.getItem(LAST_SOURCE_ID_KEY);
-      const restoreFull = () =>
-        addSource({
-          url: active === ALL_DRIVE_SENTINEL ? undefined : active,
-          shareUrl: active === ALL_DRIVE_SENTINEL ? undefined : active,
-          folderId: active,
-          refreshToken: savedRefreshToken,
-        });
+    if (savedSources.length === 0) {
+      setIsInitializing(false);
+      return;
+    }
 
-      const restorePromise = cachedSourceId
-        ? fetch(`${API_BASE}/sources/${encodeURIComponent(cachedSourceId)}/tracks`)
-            .then(async (res) => {
-              if (!res.ok) return restoreFull();
+    const restoreAll = async (): Promise<void> => {
+      let restoredCount = 0;
+      let primaryKey = "";
+      let primarySourceId: string | null = null;
+      let firstRemoteFailed = false;
+
+      for (const ref of savedSources) {
+        const shouldAppend = restoredCount > 0;
+        if (ref.kind === "local" || isLocalSourceKey(ref.key)) {
+          try {
+            const session = await restoreSavedLocalLibrary(ref.key, false);
+            activateLocalSession(session, shouldAppend, {
+              skipPersist: true,
+              skipRestorePlayback: true,
+            });
+            if (!primaryKey) {
+              primaryKey = session.id;
+              primarySourceId = session.id;
+            }
+            restoredCount += 1;
+          } catch (err: unknown) {
+            if (err instanceof LocalPermissionError) {
+              setLocalPermissionPrompt({
+                id: err.libraryId,
+                label: err.label,
+              });
+            } else {
+              removePersistedSourceByKey(ref.key);
+            }
+          }
+          continue;
+        }
+
+        const restoreFullRemote = async (): Promise<boolean> =>
+          addSource({
+            url: ref.key === ALL_DRIVE_SENTINEL ? undefined : ref.key,
+            shareUrl: ref.key === ALL_DRIVE_SENTINEL ? undefined : ref.key,
+            folderId: ref.key,
+            refreshToken: savedRefreshToken,
+            append: shouldAppend,
+            skipPersist: true,
+            skipRestorePlayback: true,
+          });
+
+        let ok = false;
+        if (ref.sourceId) {
+          try {
+            const res = await fetch(
+              `${API_BASE}/sources/${encodeURIComponent(ref.sourceId)}/tracks`,
+            );
+            if (res.ok) {
               const data = (await res.json()) as { tracks?: Track[] };
               const rawTracks = data.tracks ?? [];
-              const label = deriveSourceLabel(active);
+              const label = deriveSourceLabel(ref.key);
               const taggedTracks: Track[] = rawTracks.map((t) => ({
                 ...t,
                 remoteFileId: t.providerFileId,
-                trackSourceId: cachedSourceId,
+                trackSourceId: ref.sourceId,
               }));
               const entry: LoadedSourceEntry = {
-                id: cachedSourceId,
+                id: ref.sourceId,
                 kind: "remote",
                 label,
-                key: active,
+                key: ref.key,
                 trackCount: taggedTracks.length,
               };
-              setSourceId(cachedSourceId);
-              setSourceKey(active);
-              setSourceAuthenticated(Boolean(savedRefreshToken));
-              const nextTracks = mergeSourceIntoLibrary(
-                taggedTracks,
-                entry,
-                false,
-              );
-              syncSavedTrackOrder(nextTracks, active);
-              if (
-                !restorePlaybackStateForLibrary(nextTracks, active) &&
-                !currentRef.current
-              ) {
-                setSelectedView("all");
-                setSelectedSubfolder("");
+              if (!shouldAppend) {
+                setSourceId(ref.sourceId);
+                setSourceKey(ref.key);
+                setSourceAuthenticated(Boolean(savedRefreshToken));
               }
-              return true;
-            })
-            .catch(() => restoreFull())
-        : restoreFull();
+              mergeSourceIntoLibrary(taggedTracks, entry, shouldAppend);
+              if (!primaryKey) {
+                primaryKey = ref.key;
+                primarySourceId = ref.sourceId;
+              }
+              ok = true;
+            }
+          } catch {
+            ok = false;
+          }
+        }
+        if (!ok) {
+          ok = await restoreFullRemote();
+          if (ok && !primaryKey) {
+            primaryKey = ref.key;
+            primarySourceId =
+              loadedSourcesRef.current[0]?.id ?? primarySourceId;
+          } else if (!ok && restoredCount === 0) {
+            firstRemoteFailed = true;
+          }
+        }
+        if (ok) {
+          restoredCount += 1;
+        }
+      }
 
-      void restorePromise.finally(() => {
-        setIsInitializing(false);
-      });
-    } else {
+      if (restoredCount > 0) {
+        const resolvedPrimaryKey =
+          primaryKey ||
+          loadedSourcesRef.current[0]?.key ||
+          savedSources[0].key;
+        if (primarySourceId && !sourceId) {
+          setSourceId(primarySourceId);
+        }
+        setSourceKey(resolvedPrimaryKey);
+        writePersistedSources(loadedSourcesRef.current);
+        syncSavedTrackOrder(tracksRef.current, resolvedPrimaryKey);
+        if (
+          !restorePlaybackStateForLibrary(
+            tracksRef.current,
+            resolvedPrimaryKey,
+          ) &&
+          !currentRef.current &&
+          !firstRemoteFailed
+        ) {
+          setSelectedView("all");
+          setSelectedSubfolder("");
+        }
+      }
+    };
+
+    const p = restoreAll().finally(() => {
       setIsInitializing(false);
-    }
+    });
+    initPromiseRef.current = p;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [trackOrders, setTrackOrders] = useState<TrackOrders>(() => {
@@ -714,6 +875,8 @@ export default function Player() {
   const shuffleRef = useRef<boolean>(shuffle);
   const repeatModeRef = useRef<RepeatMode>(repeatMode);
   const playlistsRef = useRef<Playlist[]>(playlists);
+  const removedAutoLibsRef = useRef<string[]>(removedAutoLibs);
+  const initPromiseRef = useRef<Promise<void> | null>(null);
   const lastPlaybackSaveTsRef = useRef<number>(0);
 
   currentRef.current = current;
@@ -725,6 +888,7 @@ export default function Player() {
   shuffleRef.current = shuffle;
   repeatModeRef.current = repeatMode;
   playlistsRef.current = playlists;
+  removedAutoLibsRef.current = removedAutoLibs;
 
   function clearPersistedPlaybackState(): void {
     pendingRestoreRef.current = null;
@@ -1550,6 +1714,8 @@ export default function Player() {
     folderId?: string;
     refreshToken?: string;
     append?: boolean;
+    skipPersist?: boolean;
+    skipRestorePlayback?: boolean;
   }
 
   function deriveSourceLabel(rawInput: string): string {
@@ -1674,6 +1840,20 @@ export default function Player() {
     tracksRef.current = nextTracks;
     setLoadedSources(nextSources);
     setTracks(nextTracks);
+
+    // Ensure folders from newly added/re-added sources are visible in the sidebar Libraries list
+    if (removedAutoLibsRef.current.length > 0 && preparedIncoming.length > 0) {
+      const incomingLibKeys = new Set(
+        preparedIncoming.map((t) => (t.folderPath ? t.folderPath : "__misc__")),
+      );
+      const nextRemoved = removedAutoLibsRef.current.filter(
+        (key) => !incomingLibKeys.has(key),
+      );
+      if (nextRemoved.length !== removedAutoLibsRef.current.length) {
+        removedAutoLibsRef.current = nextRemoved;
+        persistRemovedAutoLibs(nextRemoved);
+      }
+    }
     return nextTracks;
   }
 
@@ -1693,6 +1873,7 @@ export default function Player() {
   function activateLocalSession(
     session: LocalLibrarySession,
     append = false,
+    options?: { skipPersist?: boolean; skipRestorePlayback?: boolean },
   ): void {
     const taggedTracks: Track[] = session.tracks.map((t) => ({
       ...t,
@@ -1723,10 +1904,15 @@ export default function Player() {
           ? null
           : "Folder loaded for this session (browser storage quota exceeded for offline caching).",
       );
-      localStorage.setItem(ACTIVE_SOURCE_KEY, session.id);
       const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
+      if (!options?.skipPersist) {
+        writePersistedSources(loadedSourcesRef.current);
+      }
       syncSavedTrackOrder(nextTracks, session.id);
-      if (!restorePlaybackStateForLibrary(nextTracks, session.id)) {
+      if (
+        !options?.skipRestorePlayback &&
+        !restorePlaybackStateForLibrary(nextTracks, session.id)
+      ) {
         setCurrent(null);
         setIsPlaying(false);
         setCurrentTime(0);
@@ -1751,7 +1937,11 @@ export default function Player() {
           : `Added ${taggedTracks.length} songs from "${session.label}" for this session.`,
       );
       const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, true);
-      syncSavedTrackOrder(nextTracks, sourceKey || session.id);
+      if (!options?.skipPersist) {
+        writePersistedSources(loadedSourcesRef.current);
+        setShowAddSourceModal(false);
+      }
+      syncSavedTrackOrder(nextTracks, sourceKeyRef.current || session.id);
     }
     void refreshSavedLocalLibraries();
   }
@@ -1850,9 +2040,7 @@ export default function Player() {
       if (localPermissionPrompt?.id === id) {
         setLocalPermissionPrompt(null);
       }
-      if (localStorage.getItem(ACTIVE_SOURCE_KEY) === id) {
-        localStorage.removeItem(ACTIVE_SOURCE_KEY);
-      }
+      removePersistedSourceByKey(id);
       await refreshSavedLocalLibraries();
     } catch (err: unknown) {
       setError(
@@ -1900,14 +2088,14 @@ export default function Player() {
       setSourceId(nextPrimary ? nextPrimary.id : null);
       if (nextPrimary) {
         setSourceKey(nextPrimary.key);
-        localStorage.setItem(ACTIVE_SOURCE_KEY, nextPrimary.key);
       }
     }
     loadedSourcesRef.current = nextSources;
     tracksRef.current = nextTracks;
     setLoadedSources(nextSources);
     setTracks(nextTracks);
-    syncSavedTrackOrder(nextTracks, sourceKey);
+    writePersistedSources(nextSources);
+    syncSavedTrackOrder(nextTracks, nextSources[0]?.key || sourceKey);
   }
 
   function handleRemoveRecentConnection(url: string): void {
@@ -1974,8 +2162,7 @@ export default function Player() {
     localSessionsRef.current.clear();
     loadedSourcesRef.current = [];
     tracksRef.current = [];
-    localStorage.removeItem(ACTIVE_SOURCE_KEY);
-    localStorage.removeItem(LAST_SOURCE_ID_KEY);
+    clearPersistedSources();
     localStorage.removeItem(REFRESH_TOKEN_KEY);
     localStorage.removeItem(USER_PROFILE_KEY);
     if (options?.clearGoogleHistory) {
@@ -2134,20 +2321,18 @@ export default function Player() {
         clearLocalObjectUrls();
         localSessionsRef.current.clear();
         setLocalSession(null);
-        setCurrent(null);
-        setIsPlaying(false);
-        setCurrentTime(0);
-        setDuration(0);
         setLocalNotice(null);
         setSourceId(nextSourceId || null);
         setSourceKey(connectedSourceKey);
-        localStorage.setItem(ACTIVE_SOURCE_KEY, connectedSourceKey);
-        if (nextSourceId) {
-          localStorage.setItem(LAST_SOURCE_ID_KEY, nextSourceId);
-        }
         const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
+        if (!payload.skipPersist) {
+          writePersistedSources(loadedSourcesRef.current);
+        }
         syncSavedTrackOrder(nextTracks, connectedSourceKey);
-        if (!restorePlaybackStateForLibrary(nextTracks, connectedSourceKey)) {
+        if (
+          !payload.skipRestorePlayback &&
+          !restorePlaybackStateForLibrary(nextTracks, connectedSourceKey)
+        ) {
           setCurrent(null);
           setIsPlaying(false);
           setCurrentTime(0);
@@ -2159,13 +2344,19 @@ export default function Player() {
         }
       } else {
         if (!sourceId) setSourceId(nextSourceId || null);
-        if (!sourceKey) {
+        if (!sourceKeyRef.current) {
           setSourceKey(connectedSourceKey);
-          localStorage.setItem(ACTIVE_SOURCE_KEY, connectedSourceKey);
         }
         setLocalNotice(`Added ${taggedTracks.length} songs from "${label}".`);
         const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, true);
-        syncSavedTrackOrder(nextTracks, sourceKey || connectedSourceKey);
+        if (!payload.skipPersist) {
+          writePersistedSources(loadedSourcesRef.current);
+          setShowAddSourceModal(false);
+        }
+        syncSavedTrackOrder(
+          nextTracks,
+          sourceKeyRef.current || connectedSourceKey,
+        );
       }
 
       rememberConnection(payload.url ?? payload.shareUrl ?? payload.folderId);
@@ -2279,6 +2470,9 @@ export default function Player() {
           const profile = { name, email, picture };
           localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(profile));
           setUserProfile(profile);
+        }
+        if (initPromiseRef.current) {
+          await initPromiseRef.current;
         }
         await addSource({
           url: link === ALL_DRIVE_SENTINEL ? undefined : link,
@@ -3420,7 +3614,13 @@ export default function Player() {
           key: sourceKey || sourceId,
           trackCount: taggedTracks.length,
         };
-        const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
+        const shouldAppend = loadedSourcesRef.current.length > 1;
+        const nextTracks = mergeSourceIntoLibrary(
+          taggedTracks,
+          entry,
+          shouldAppend,
+        );
+        writePersistedSources(loadedSourcesRef.current);
         syncSavedTrackOrder(nextTracks, sourceKey || ALL_DRIVE_SENTINEL);
         setLocalNotice(`Synced ${taggedTracks.length} songs from Google Drive.`);
       }
@@ -3503,8 +3703,7 @@ export default function Player() {
             type="button"
             className="init-cancel-btn"
             onClick={() => {
-              localStorage.removeItem(ACTIVE_SOURCE_KEY);
-              localStorage.removeItem(LAST_SOURCE_ID_KEY);
+              clearPersistedSources();
               clearPersistedPlaybackState();
               setIsInitializing(false);
               navigate("/login");
