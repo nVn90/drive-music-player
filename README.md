@@ -1,4 +1,4 @@
-# Drive Music Player — scaffold
+# Ownify — One Account. Every Sound.
 
 A pluggable backend that streams audio from Google Drive, OneDrive, or Mega
 links (plus a best-effort fallback for direct file URLs), and a minimal

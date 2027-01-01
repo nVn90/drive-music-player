@@ -10,6 +10,14 @@ import { router as sourcesRouter } from "./routes/sources.js";
 import { router as streamRouter } from "./routes/stream.js";
 import { router as authRouter } from "./routes/auth.js";
 import { router as metadataRouter } from "./routes/metadata.js";
+import { router as ownifyAuthRouter } from "./routes/ownifyAuth.js";
+import { router as devicesRouter } from "./routes/devices.js";
+import { libraryRouter, sourcesManageRouter } from "./routes/library.js";
+import { router as playbackRouter } from "./routes/playback.js";
+import { playlistsRouter, favouritesRouter } from "./routes/playlists.js";
+import { router as syncRouter } from "./routes/sync.js";
+import { signalingHub } from "./realtime/signalingHub.js";
+import { ownifyStore } from "./db/ownifyStore.js";
 import { listProviderIds } from "./providers/index.js";
 import { mountStaticSPA } from "./middleware/static.js";
 
@@ -32,6 +40,8 @@ app.use(
         connectSrc: [
           "'self'",
           "blob:",
+          "ws:",
+          "wss:",
           "https://www.googleapis.com",
           "https://accounts.google.com",
         ],
@@ -71,7 +81,7 @@ if (!IS_PROD || CLIENT_URL) {
     cors({
       origin: CLIENT_URL ?? "http://localhost:5173",
       methods: ["GET", "POST", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Range"],
+      allowedHeaders: ["Content-Type", "Range", "Authorization", "X-Ownify-Device-Token"],
       exposedHeaders: [
         "Content-Length",
         "Content-Range",
@@ -91,7 +101,15 @@ app.get("/healthz", (_req, res) => res.json({ status: "ok" }));
 app.get("/api/providers", (_req, res) =>
   res.json({ providers: listProviderIds() }),
 );
+app.use("/api/auth", ownifyAuthRouter);
 app.use("/api/auth", authRouter);
+app.use("/api/devices", devicesRouter);
+app.use("/api/library/sources", sourcesManageRouter);
+app.use("/api/library", libraryRouter);
+app.use("/api/playback", playbackRouter);
+app.use("/api/playlists", playlistsRouter);
+app.use("/api/favourites", favouritesRouter);
+app.use("/api/sync", syncRouter);
 app.use("/api/sources", sourcesRouter);
 app.use("/api/sources", metadataRouter);
 app.use("/api/sources", streamRouter); // nested: /api/sources/:id/stream/:trackId
@@ -110,15 +128,17 @@ if (IS_PROD) {
 const port = Number(process.env.PORT ?? (IS_PROD ? 3000 : 4000));
 const httpServer = app.listen(port, () =>
   console.log(
-    `[drive-music-player] listening on :${port}  NODE_ENV=${process.env.NODE_ENV ?? "development"}`,
+    `[ownify] listening on :${port}  NODE_ENV=${process.env.NODE_ENV ?? "development"}`,
   ),
 );
+signalingHub.attach(httpServer);
 
 // ── Graceful shutdown ─────────────────────────────────────────────────────────
 // Docker / PM2 send SIGTERM. Stop accepting new connections and let in-flight
 // streaming requests drain. Force-exit after 30 s if they haven't.
 function shutdown(signal: string): void {
   console.log(`Received ${signal}. Shutting down gracefully…`);
+  ownifyStore.flushToDisk();
   httpServer.close(() => {
     console.log("HTTP server closed. Exiting.");
     process.exit(0);

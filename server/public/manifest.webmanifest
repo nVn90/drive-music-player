@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Hymnora",
-  "short_name": "Hymnora",
-  "description": "Your Music. Your Universe. Play your offline local music libraries, Google Drive, and cloud providers in lossless quality.",
+  "name": "Ownify",
+  "short_name": "Ownify",
+  "description": "One Account. Every Sound. Play your offline local music libraries, Google Drive, and remote devices in lossless quality.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -12,19 +12,19 @@
   "categories": ["music", "entertainment"],
   "icons": [
     {
-      "src": "/hymnora-favicon.svg",
+      "src": "/ownify-favicon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
     },
     {
-      "src": "/hymnora-favicon.png",
+      "src": "/ownify-favicon.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/hymnora-favicon.png",
+      "src": "/ownify-favicon.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"

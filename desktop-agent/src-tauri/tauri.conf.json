@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Ownify Desktop",
+  "version": "0.1.0",
+  "identifier": "io.ownify.desktop",
+  "build": {
+    "frontendDist": "../../server/public"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Ownify Desktop Agent",
+        "width": 960,
+        "height": 640,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' https: wss:"
+    }
+  }
+}

@@ -75,8 +75,8 @@ router.get('/:id/tracks', (req: Request, res: Response) => {
   }
 });
 
-// POST /api/sources/:id/resync — re-list files (new songs added since last sync)
-router.post('/:id/resync', async (req: Request, res: Response) => {
+// POST /api/sources/:id/resync (and /scan alias) — re-list files (new songs added since last sync)
+async function handleResync(req: Request, res: Response): Promise<void> {
   try {
     const source = store.getSource(req.params['id'] as string);
     const provider = getProvider(source.provider);
@@ -86,4 +86,7 @@ router.post('/:id/resync', async (req: Request, res: Response) => {
   } catch (err: unknown) {
     res.status(400).json({ error: (err as Error).message });
   }
-});
+}
+
+router.post('/:id/resync', handleResync);
+router.post('/:id/scan', handleResync);

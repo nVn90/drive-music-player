@@ -29,6 +29,10 @@ import {
   MAX_LAST_TRACK_BYTES,
   saveCachedLastTrack,
 } from "./lastTrackCache";
+import {
+  OwnifyEcosystemDrawer,
+  type EcosystemTab,
+} from "./components/OwnifyEcosystemDrawer";
 
 // __API_BASE__ is injected at build time by Vite (see vite.config.ts).
 // In development the Vite proxy forwards /api → http://localhost:4000.
@@ -56,6 +60,7 @@ const USER_PROFILE_KEY = "cloudsound.user-profile";
 const REFRESH_TOKEN_KEY = "cloudsound.refresh-token";
 const VOLUME_KEY = "cloudsound.volume";
 const SHOW_BANNER_KEY = "cloudsound.show-banner";
+const RECENT_TRACKS_KEY = "ownify.recent-tracks";
 const DEFAULT_VOLUME = 0.2;
 const PLAYBACK_SAVE_INTERVAL_MS = 2000;
 
@@ -427,6 +432,16 @@ export default function Player() {
   const loadedSourcesRef = useRef<LoadedSourceEntry[]>([]);
   const [loadedSources, setLoadedSources] = useState<LoadedSourceEntry[]>([]);
   const [showAddSourceModal, setShowAddSourceModal] = useState(false);
+  const [showEcosystemDrawer, setShowEcosystemDrawer] = useState(false);
+  const [ecosystemTab, setEcosystemTab] = useState<EcosystemTab>("account");
+  const [recentTrackIds, setRecentTrackIds] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(RECENT_TRACKS_KEY) ?? "[]");
+      return Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : [];
+    } catch {
+      return [];
+    }
+  });
   const [insidePathInput, setInsidePathInput] = useState("");
   const [isAddingSource, setIsAddingSource] = useState(false);
   const [addSourceError, setAddSourceError] = useState<string | null>(null);
@@ -2646,6 +2661,18 @@ export default function Player() {
     setError(null);
     setDecodingStatus(null);
     setCurrent(track);
+    setRecentTrackIds((prev) => {
+      const next = [
+        track.providerFileId,
+        ...prev.filter((id) => id !== track.providerFileId),
+      ].slice(0, 50);
+      try {
+        localStorage.setItem(RECENT_TRACKS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
     setShowMobileQueue(false);
     if (!audioRef.current) return;
 
@@ -3231,6 +3258,19 @@ export default function Player() {
       sourceTracks = tracks.filter((track) =>
         likedTrackIds.includes(track.providerFileId),
       );
+    else if (selectedView === "recent") {
+      const rank = new Map(recentTrackIds.map((id, i) => [id, i]));
+      sourceTracks = tracks
+        .filter((track) => rank.has(track.providerFileId))
+        .sort(
+          (a, b) =>
+            (rank.get(a.providerFileId) ?? 999) -
+            (rank.get(b.providerFileId) ?? 999),
+        );
+    } else if (selectedView === "local")
+      sourceTracks = tracks.filter((track) => Boolean(track.localSessionId));
+    else if (selectedView === "drive")
+      sourceTracks = tracks.filter((track) => !track.localSessionId);
     else if (selectedView.startsWith("auto:")) {
       const libKey = selectedView.slice(5);
       if (libKey === "__misc__") {
@@ -3365,6 +3405,9 @@ export default function Player() {
   /** Human-readable title for the current view. */
   const viewTitle = useMemo(() => {
     if (selectedView === "liked") return "Liked songs";
+    if (selectedView === "recent") return "Recently played";
+    if (selectedView === "local") return "Local music";
+    if (selectedView === "drive") return "Google Drive";
     if (selectedView === "all") return "All songs";
     if (selectedView === "auto:__misc__") return "Misc";
     if (selectedView.startsWith("auto:"))
@@ -3682,8 +3725,8 @@ export default function Player() {
       <div className="init-screen" role="status" aria-live="polite">
         <div className="init-card">
           <img
-            src="/hymnora-favicon.svg"
-            alt="Hymnora"
+            src="/ownify-favicon.svg"
+            alt="Ownify"
             className="brand-mark"
           />
           <div className="init-spinner-row">
@@ -3760,15 +3803,15 @@ export default function Player() {
                   <div className="connect-hero">
                     <div className="connect-brand-row">
                       <img
-                        src="/hymnora-favicon.svg"
+                        src="/ownify-favicon.svg"
                         alt=""
                         aria-hidden="true"
                         className="brand-mark"
                       />
                       <div className="connect-brand-copy">
-                        <span className="connect-brand-name">Hymnora</span>
+                        <span className="connect-brand-name">Ownify</span>
                         <span className="connect-brand-tagline">
-                          Your Music. Your Universe.
+                          One Account. Every Sound.
                         </span>
                       </div>
                     </div>
@@ -3788,7 +3831,7 @@ export default function Player() {
                       (deferredInstallPrompt || isIosBrowser) && (
                         <section
                           className="pwa-install-banner"
-                          aria-label="Install Hymnora app"
+                          aria-label="Install Ownify app"
                         >
                           <div className="pwa-install-copy">
                             <strong>
@@ -3796,7 +3839,7 @@ export default function Player() {
                                 className="fa-solid fa-mobile-screen-button"
                                 aria-hidden="true"
                               />{" "}
-                              Install Hymnora App
+                              Install Ownify App
                             </strong>
                             <span>
                               Install on your phone or desktop for instant
@@ -4118,7 +4161,7 @@ export default function Player() {
                         <div>
                           <strong>This folder is private</strong>
                           <span>
-                            Sign in with Google to grant Hymnora access.
+                            Sign in with Google to grant Ownify access.
                           </span>
                         </div>
                         <button
@@ -4306,11 +4349,11 @@ export default function Player() {
                   >
                     <div className="sidebar-brand">
                       <img
-                        src="/hymnora-favicon.svg"
-                        alt="Hymnora"
+                        src="/ownify-favicon.svg"
+                        alt="Ownify"
                         className="brand-mark small"
                       />
-                      <span>Hymnora</span>
+                      <span>Ownify</span>
                       <button
                         className="sidebar-close-btn"
                         onClick={() => setMobileSidebarOpen(false)}
@@ -4371,8 +4414,47 @@ export default function Player() {
                         <span className="playlist-cover cover-coral">
                           <i className="fa-solid fa-heart" />
                         </span>
-                        <span>Liked songs</span>
+                        <span>Favourites</span>
                         <b>{likedInLibraryCount}</b>
+                      </button>
+                      <button
+                        className={`playlist-item ${selectedView === "recent" ? "selected" : ""}`}
+                        onClick={() => {
+                          setSelectedView("recent");
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <span className="playlist-cover cover-blue">
+                          <i className="fa-solid fa-clock-rotate-left" />
+                        </span>
+                        <span>Recently played</span>
+                        <b>{recentTrackIds.filter((id) => tracks.some((t) => t.providerFileId === id)).length}</b>
+                      </button>
+                      <button
+                        className={`playlist-item ${selectedView === "local" ? "selected" : ""}`}
+                        onClick={() => {
+                          setSelectedView("local");
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <span className="playlist-cover cover-blue">
+                          <i className="fa-solid fa-hard-drive" />
+                        </span>
+                        <span>Local music</span>
+                        <b>{tracks.filter((t) => Boolean(t.localSessionId)).length}</b>
+                      </button>
+                      <button
+                        className={`playlist-item ${selectedView === "drive" ? "selected" : ""}`}
+                        onClick={() => {
+                          setSelectedView("drive");
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <span className="playlist-cover cover-blue">
+                          <i className="fa-brands fa-google-drive" />
+                        </span>
+                        <span>Google Drive</span>
+                        <b>{tracks.filter((t) => !t.localSessionId).length}</b>
                       </button>
 
                       {/* ── Auto-libraries ── */}
@@ -4943,6 +5025,50 @@ export default function Player() {
                       )}
                       <button
                         type="button"
+                        className="sidebar-switch-btn"
+                        onClick={() => {
+                          setEcosystemTab("account");
+                          setShowEcosystemDrawer(true);
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <i className="fa-solid fa-user" /> Ownify account
+                      </button>
+                      <button
+                        type="button"
+                        className="sidebar-switch-btn"
+                        onClick={() => {
+                          setEcosystemTab("devices");
+                          setShowEcosystemDrawer(true);
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <i className="fa-solid fa-laptop" /> Devices
+                      </button>
+                      <button
+                        type="button"
+                        className="sidebar-switch-btn"
+                        onClick={() => {
+                          setEcosystemTab("sources");
+                          setShowEcosystemDrawer(true);
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <i className="fa-solid fa-cloud" /> Connected sources
+                      </button>
+                      <button
+                        type="button"
+                        className="sidebar-switch-btn"
+                        onClick={() => {
+                          setEcosystemTab("settings");
+                          setShowEcosystemDrawer(true);
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <i className="fa-solid fa-gear" /> Settings
+                      </button>
+                      <button
+                        type="button"
                         className="sidebar-switch-btn sidebar-add-source-btn"
                         onClick={() => {
                           setAddSourceError(null);
@@ -4961,7 +5087,7 @@ export default function Player() {
                           setMobileSidebarOpen(false);
                           disconnectLibrary({
                             notice: hasGoogleAuth
-                              ? "Signed out of Hymnora."
+                              ? "Signed out of Ownify."
                               : undefined,
                           });
                         }}
@@ -5008,11 +5134,11 @@ export default function Player() {
                       </button>
                       <span className="topbar-mobile-brand">
                         <img
-                          src="/hymnora-favicon.svg"
-                          alt="Hymnora"
+                          src="/ownify-favicon.svg"
+                          alt="Ownify"
                           className="brand-mark small"
                         />
-                        <span>Hymnora</span>
+                        <span>Ownify</span>
                       </span>
                       <div className="search-box">
                         <i className="fa-solid fa-magnifying-glass" />
@@ -5108,7 +5234,7 @@ export default function Player() {
                               onClick={() =>
                                 disconnectLibrary({
                                   notice: hasGoogleAuth
-                                    ? "Signed out of Hymnora."
+                                    ? "Signed out of Ownify."
                                     : undefined,
                                 })
                               }
@@ -5131,7 +5257,7 @@ export default function Player() {
                                   </span>
                                   <p>
                                     Log out only signs out on this device. To
-                                    completely remove Hymnora&apos;s permission
+                                    completely remove Ownify&apos;s permission
                                     from your Google Account, revoke access
                                     below.
                                   </p>
@@ -6874,7 +7000,7 @@ export default function Player() {
                                 />{" "}
                                 {isLocalMode
                                   ? "Offline Local"
-                                  : "Hymnora Player"}
+                                  : "Ownify Player"}
                               </span> */}
                               </div>
 
@@ -7361,7 +7487,7 @@ export default function Player() {
                               <div>
                                 <strong>This Drive folder is private</strong>
                                 <span>
-                                  Sign in with Google to grant Hymnora access.
+                                  Sign in with Google to grant Ownify access.
                                 </span>
                               </div>
                               <button
@@ -7627,7 +7753,7 @@ export default function Player() {
 
                 <p className="drive-sheet-trust">
                   <i className="fa-solid fa-lock" aria-hidden="true" />{" "}
-                  Read-only access · Hymnora never modifies or deletes your
+                  Read-only access · Ownify never modifies or deletes your
                   files.
                 </p>
               </div>
@@ -7703,7 +7829,7 @@ export default function Player() {
                     <div>
                       <strong>This folder is private</strong>
                       <span>
-                        Sign in with Google to grant Hymnora read-only access.
+                        Sign in with Google to grant Ownify read-only access.
                       </span>
                     </div>
                     <button
@@ -7768,7 +7894,7 @@ export default function Player() {
               <div className="drive-sheet-titles">
                 <h3 id="revoke-modal-title">Remove Google Drive access?</h3>
                 <p>
-                  This revokes Hymnora&apos;s read-only permission from your
+                  This revokes Ownify&apos;s read-only permission from your
                   Google Account, clears cached tracks from the server, and
                   signs you out of this device.
                 </p>
@@ -7812,6 +7938,27 @@ export default function Player() {
           </div>
         </div>
       )}
+
+      <OwnifyEcosystemDrawer
+        open={showEcosystemDrawer}
+        initialTab={ecosystemTab}
+        apiBase={API_BASE}
+        isAppInstalled={isAppInstalled}
+        hasGoogleAuth={hasGoogleAuth}
+        googleEmail={userProfile?.email}
+        loadedSources={loadedSources}
+        playlists={playlists}
+        likedTrackIds={likedTrackIds}
+        recentTrackIds={recentTrackIds}
+        onClose={() => setShowEcosystemDrawer(false)}
+        onConnectDrive={() => {
+          setDriveSheetAppend(true);
+          setDriveSheetError(null);
+          setAuthRequired(false);
+          setDriveSheetMode("choose");
+        }}
+        onAddLocalSource={() => void handlePickLocalFolder(true)}
+      />
     </>
   );
 }

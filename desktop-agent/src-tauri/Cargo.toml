@@ -1,0 +1,19 @@
+[package]
+name = "ownify-desktop-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Optional Ownify Desktop Agent — securely shares approved local music folders with your other Ownify devices."
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# Planned crates for native production build:
+# keyring = "3"            # OS keychain storage for revocable deviceToken
+# notify = "7"             # Recursive folder watcher for incremental sync
+# tokio-tungstenite = "0.24" # Outbound WSS client for /ws/device & /ws/signaling
+# webrtc = "0.12"          # WebRTC DataChannel audio streaming + TURN relay

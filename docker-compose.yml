@@ -20,6 +20,14 @@ services:
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-https://music.scorpionshadow.io/api/auth/google/callback}
+      GOOGLE_DRIVE_SCOPE: ${GOOGLE_DRIVE_SCOPE:-https://www.googleapis.com/auth/drive.readonly}
+      OWNIFY_TOKEN_SECRET: ${OWNIFY_TOKEN_SECRET:-}
+      OWNIFY_ENCRYPTION_KEY: ${OWNIFY_ENCRYPTION_KEY:-}
+      OWNIFY_DATA_DIR: ${OWNIFY_DATA_DIR:-/app/server/.cache/ownify-data}
+      ENABLE_SERVER_AUDIO_CACHE: ${ENABLE_SERVER_AUDIO_CACHE:-false}
+      STUN_URLS: ${STUN_URLS:-stun:stun.l.google.com:19302}
+      TURN_URLS: ${TURN_URLS:-}
+      TURN_STATIC_AUTH_SECRET: ${TURN_STATIC_AUTH_SECRET:-}
       MS_TENANT_ID: ${MS_TENANT_ID:-}
       MS_CLIENT_ID: ${MS_CLIENT_ID:-}
       MS_CLIENT_SECRET: ${MS_CLIENT_SECRET:-}

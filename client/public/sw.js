@@ -1,10 +1,10 @@
-const CACHE_NAME = 'hymnora-offline-v1';
+const CACHE_NAME = 'ownify-offline-v1';
 const APP_SHELL_URLS = [
   '/',
   '/index.html',
-  '/hymnora-favicon.svg',
-  '/hymnora-favicon.png',
-  '/hymnora-favicon.ico',
+  '/ownify-favicon.svg',
+  '/ownify-favicon.png',
+  '/ownify-favicon.ico',
   '/manifest.webmanifest',
 ];
 
