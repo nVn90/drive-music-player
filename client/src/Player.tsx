@@ -33,6 +33,7 @@ import {
   OwnifyEcosystemDrawer,
   type EcosystemTab,
 } from "./components/OwnifyEcosystemDrawer";
+import { getStoredOwnifyToken } from "./services/ownifyApi";
 
 // __API_BASE__ is injected at build time by Vite (see vite.config.ts).
 // In development the Vite proxy forwards /api → http://localhost:4000.
@@ -3685,8 +3686,12 @@ export default function Player() {
     sessionStorage.setItem(PENDING_AUTH_LINK_KEY, target);
     sessionStorage.setItem(PENDING_AUTH_APPEND_KEY, append ? "1" : "0");
     try {
+      const ownifyToken = getStoredOwnifyToken();
       const res = await fetch(
         `${API_BASE}/auth/google/start?folderId=${encodeURIComponent(target)}`,
+        ownifyToken
+          ? { headers: { Authorization: `Bearer ${ownifyToken}` } }
+          : undefined,
       );
       const data = (await res.json()) as {
         authorizationUrl?: string;
@@ -3801,19 +3806,41 @@ export default function Player() {
                   aria-labelledby="connect-heading"
                 >
                   <div className="connect-hero">
-                    <div className="connect-brand-row">
-                      <img
-                        src="/ownify-favicon.svg"
-                        alt=""
-                        aria-hidden="true"
-                        className="brand-mark"
-                      />
-                      <div className="connect-brand-copy">
-                        <span className="connect-brand-name">Ownify</span>
-                        <span className="connect-brand-tagline">
-                          One Account. Every Sound.
-                        </span>
+                    <div className="connect-brand-row" style={{ justifyContent: "space-between", width: "100%" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                        <img
+                          src="/ownify-favicon.svg"
+                          alt=""
+                          aria-hidden="true"
+                          className="brand-mark"
+                        />
+                        <div className="connect-brand-copy">
+                          <span className="connect-brand-name">Ownify</span>
+                          <span className="connect-brand-tagline">
+                            One Account. Every Sound.
+                          </span>
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEcosystemTab("account");
+                          setShowEcosystemDrawer(true);
+                        }}
+                        style={{
+                          padding: "7px 12px",
+                          borderRadius: 999,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          background: "rgba(216,243,106,0.14)",
+                          color: "#d8f36a",
+                          border: "1px solid rgba(216,243,106,0.3)",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <i className="fa-solid fa-user" style={{ marginRight: 6 }} aria-hidden="true" />
+                        Account
+                      </button>
                     </div>
 
                     {!isOnline && (

@@ -126,9 +126,23 @@ export function createOwnifyApi(apiBase: string) {
     };
     if (token) headers.Authorization = `Bearer ${token}`;
 
-    const res = await fetch(`${apiBase}${path}`, { ...init, headers });
-    const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+    let res: Response;
+    try {
+      res = await fetch(`${apiBase}${path}`, { ...init, headers });
+    } catch {
+      throw new Error(
+        'Cannot reach the Ownify server. Make sure the backend server is running and accessible.'
+      );
+    }
+    const contentType = res.headers.get('content-type') ?? '';
+    const isJson = contentType.includes('application/json');
+    const data = (isJson ? await res.json().catch(() => ({})) : {}) as T & { error?: string };
     if (!res.ok) {
+      if (res.status === 404 && !data.error) {
+        throw new Error(
+          'Ownify API route not found (404). Make sure the server is running the latest Ownify build.'
+        );
+      }
       throw new Error(data.error || `Request failed (${res.status})`);
     }
     return data;

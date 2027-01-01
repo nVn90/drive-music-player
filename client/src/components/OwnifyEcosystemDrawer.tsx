@@ -264,6 +264,7 @@ export function OwnifyEcosystemDrawer({
   return (
     <div
       className="modal-backdrop"
+      style={{ zIndex: 1200 }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="ownify-eco-title"
@@ -348,7 +349,11 @@ export function OwnifyEcosystemDrawer({
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
                   type="button"
-                  onClick={() => setAuthMode('login')}
+                  onClick={() => {
+                    setAuthMode('login');
+                    setErrorMessage(null);
+                    setStatusMessage(null);
+                  }}
                   style={{
                     flex: 1,
                     padding: '7px 10px',
@@ -363,7 +368,11 @@ export function OwnifyEcosystemDrawer({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setAuthMode('register')}
+                  onClick={() => {
+                    setAuthMode('register');
+                    setErrorMessage(null);
+                    setStatusMessage(null);
+                  }}
                   style={{
                     flex: 1,
                     padding: '7px 10px',
@@ -380,6 +389,7 @@ export function OwnifyEcosystemDrawer({
               {authMode === 'register' && (
                 <input
                   className="modal-input"
+                  autoComplete="name"
                   placeholder="Display name"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
@@ -388,6 +398,7 @@ export function OwnifyEcosystemDrawer({
               <input
                 className="modal-input"
                 type="email"
+                autoComplete="email"
                 required
                 placeholder="Email address"
                 value={email}
@@ -396,6 +407,7 @@ export function OwnifyEcosystemDrawer({
               <input
                 className="modal-input"
                 type="password"
+                autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
                 required
                 minLength={8}
                 placeholder="Password (min. 8 characters)"

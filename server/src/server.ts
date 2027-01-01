@@ -80,7 +80,7 @@ if (!IS_PROD || CLIENT_URL) {
   app.use(
     cors({
       origin: CLIENT_URL ?? "http://localhost:5173",
-      methods: ["GET", "POST", "OPTIONS"],
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
       allowedHeaders: ["Content-Type", "Range", "Authorization", "X-Ownify-Device-Token"],
       exposedHeaders: [
         "Content-Length",

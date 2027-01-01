@@ -1318,4 +1318,8 @@ export class OwnifyStore {
   }
 }
 
-export const ownifyStore = new OwnifyStore(process.env.OWNIFY_DATA_DIR || undefined);
+const defaultDataDir =
+  process.env.OWNIFY_DATA_DIR?.trim() ||
+  (process.env.NODE_ENV === 'test' ? undefined : path.resolve(process.cwd(), '.cache', 'ownify-data'));
+
+export const ownifyStore = new OwnifyStore(defaultDataDir);
