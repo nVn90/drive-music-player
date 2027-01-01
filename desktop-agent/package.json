@@ -1,0 +1,6 @@
+{
+  "name": "ownify-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ownify Desktop (Tauri 2) companion app"
+}
