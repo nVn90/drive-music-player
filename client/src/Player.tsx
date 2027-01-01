@@ -2750,7 +2750,14 @@ export default function Player() {
           activeAudioUrlRef.current = null;
         }
 
-        const fallbackUrl = resolved.relayUrl || resolved.streamUrl;
+        const rawFallback = resolved.relayUrl || resolved.streamUrl;
+        const apiOrigin = /^https?:\/\//i.test(API_BASE)
+          ? API_BASE.replace(/\/api\/?$/, "")
+          : "";
+        const fallbackUrl =
+          rawFallback && rawFallback.startsWith("/")
+            ? `${apiOrigin}${rawFallback}`
+            : rawFallback;
         const startHttpPlayback = async (url: string) => {
           audio.src = url;
           audio.playbackRate = playbackRate;

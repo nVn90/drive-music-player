@@ -31,6 +31,7 @@ const app = express();
 // CSP is tuned to allow the Google Drive Picker, audio blob: URLs, FA/Google Fonts.
 app.use(
   helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
@@ -72,25 +73,38 @@ app.use(
 app.use(morgan(IS_PROD ? "combined" : "dev"));
 
 // ── CORS ──────────────────────────────────────────────────────────────────────
-// In production the server serves the SPA itself — same-origin requests need
-// no CORS headers. Enable CORS only in development (Vite on :5173 → API on :4000)
-// or when CLIENT_URL is explicitly provided (e.g. separate staging domain).
+// In production the server serves the SPA itself, and installed Ownify Desktop
+// apps (Tauri 2 WebView) call the API from `http(s)://tauri.localhost` / `tauri://localhost`.
 const CLIENT_URL = process.env.CLIENT_URL;
-if (!IS_PROD || CLIENT_URL) {
-  app.use(
-    cors({
-      origin: CLIENT_URL ?? "http://localhost:5173",
-      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Range", "Authorization", "X-Ownify-Device-Token"],
-      exposedHeaders: [
-        "Content-Length",
-        "Content-Range",
-        "Accept-Ranges",
-        "Content-Type",
-      ],
-    }),
-  );
-}
+const ALLOWED_ORIGINS = new Set(
+  [
+    CLIENT_URL ?? "http://localhost:5173",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+  ].filter(Boolean),
+);
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow same-origin / server-to-server requests (no Origin header)
+      // and any explicitly allowed web or Ownify Desktop origin.
+      if (!origin || ALLOWED_ORIGINS.has(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Range", "Authorization", "X-Ownify-Device-Token"],
+    exposedHeaders: [
+      "Content-Length",
+      "Content-Range",
+      "Accept-Ranges",
+      "Content-Type",
+    ],
+  }),
+);
 
 app.use(express.json({ limit: '2mb' }));
 
