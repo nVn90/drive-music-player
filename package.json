@@ -4,7 +4,7 @@
   "private": true,
   "description": "Root workspace for Drive Music Player",
   "scripts": {
-    "dev": "npm run dev --workspaces",
+    "dev": "node scripts/dev.mjs",
     "build": "npm run build --workspace=drive-music-player-client && npm run build --workspace=drive-music-player-server",
     "start": "pm2 start ecosystem.config.cjs",
     "stop": "pm2 stop drive-music-player",
