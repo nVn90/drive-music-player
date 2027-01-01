@@ -100,17 +100,24 @@ router.post('/:trackId/resolve', requireAuth, (req: AuthenticatedRequest, res: R
     deviceId,
   });
 
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim();
+  const proto = forwardedProto || req.protocol || 'https';
+  const host = String(req.headers['x-forwarded-host'] ?? req.get('host') ?? '').split(',')[0].trim();
+  const publicOrigin = host ? `${proto}://${host}` : '';
+
   const ice = transport === 'webrtc' ? buildIceServers(userId) : undefined;
   const effectiveTransport =
     transport === 'webrtc' && !ice?.hasTurnRelay ? 'relay' : transport;
-  const streamUrl =
+  const relStreamUrl =
     transport === 'http-range' && sourceRecord?.legacySourceId
       ? `/api/sources/${encodeURIComponent(sourceRecord.legacySourceId)}/stream/${encodeURIComponent(selected.externalFileId)}`
       : undefined;
-  const relayUrl =
+  const relRelayUrl =
     transport === 'webrtc'
       ? `/api/playback/relay/${encodeURIComponent(session.id)}?token=${encodeURIComponent(playbackToken)}`
       : undefined;
+  const streamUrl = relStreamUrl && publicOrigin ? `${publicOrigin}${relStreamUrl}` : relStreamUrl;
+  const relayUrl = relRelayUrl && publicOrigin ? `${publicOrigin}${relRelayUrl}` : relRelayUrl;
 
   res.json({
     sessionId: session.id,
