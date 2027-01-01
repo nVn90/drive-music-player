@@ -37,6 +37,12 @@ import {
   createOwnifyApi,
   getStoredOwnifyToken,
 } from "./services/ownifyApi";
+import {
+  autoSyncCollections,
+  autoSyncDeviceTracks,
+  resetAutoSyncState,
+} from "./services/autoSync";
+import { RemoteStreamClient } from "./services/remoteStreamClient";
 
 // __API_BASE__ is injected at build time by Vite (see vite.config.ts).
 // In development the Vite proxy forwards /api → http://localhost:4000.
@@ -443,6 +449,7 @@ export default function Player() {
   const [loadedSources, setLoadedSources] = useState<LoadedSourceEntry[]>([]);
   const [showAddSourceModal, setShowAddSourceModal] = useState(false);
   const pendingRemoteStreamRef = useRef<string | null>(null);
+  const remoteClientRef = useRef<RemoteStreamClient | null>(null);
   const ownifyApi = useMemo(() => createOwnifyApi(API_BASE), []);
   const [remotePcTrackCount, setRemotePcTrackCount] = useState(0);
   const [showEcosystemDrawer, setShowEcosystemDrawer] = useState(false);
@@ -2730,26 +2737,85 @@ export default function Player() {
 
     if (track.remoteUnifiedTrackId) {
       try {
+        remoteClientRef.current?.close();
+        remoteClientRef.current = null;
         const resolved = await ownifyApi.resolvePlayback(
           track.remoteUnifiedTrackId,
           track.remoteSourceRefId,
         );
         if (attempt !== playbackAttemptRef.current) return;
-        const url = resolved.relayUrl || resolved.streamUrl;
-        if (!url) {
-          throw new Error("Remote stream URL unavailable for this track.");
-        }
         const audio = audioRef.current;
         if (activeAudioUrlRef.current) {
           URL.revokeObjectURL(activeAudioUrlRef.current);
           activeAudioUrlRef.current = null;
         }
-        audio.src = url;
-        audio.playbackRate = playbackRate;
-        audio.volume = isMuted ? 0 : volume;
-        audio.load();
-        await audio.play();
-        if (attempt === playbackAttemptRef.current) setIsPlaying(true);
+
+        const fallbackUrl = resolved.relayUrl || resolved.streamUrl;
+        const startHttpPlayback = async (url: string) => {
+          audio.src = url;
+          audio.playbackRate = playbackRate;
+          audio.volume = isMuted ? 0 : volume;
+          audio.load();
+          await audio.play();
+          if (attempt === playbackAttemptRef.current) setIsPlaying(true);
+        };
+
+        // Prefer real WebRTC P2P when TURN/STUN signaling is configured;
+        // automatically fall back to ephemeral HTTP pass-through relay if
+        // peer negotiation isn't answered within 4s.
+        if (
+          resolved.transport === "webrtc" &&
+          resolved.signalingUrl &&
+          Array.isArray(resolved.iceServers) &&
+          resolved.iceServers.length > 0 &&
+          typeof RTCPeerConnection !== "undefined"
+        ) {
+          let settled = false;
+          const chunks: ArrayBuffer[] = [];
+          const client = new RemoteStreamClient({
+            onState: (state) => {
+              if (attempt !== playbackAttemptRef.current || settled) return;
+              if (state === "error" || state === "closed") {
+                settled = true;
+                client.close();
+                if (fallbackUrl) void startHttpPlayback(fallbackUrl);
+              }
+            },
+            onChunk: (chunk) => {
+              if (attempt !== playbackAttemptRef.current) return;
+              chunks.push(chunk);
+              if (!settled && chunks.length >= 2) {
+                settled = true;
+                const blob = new Blob(chunks, {
+                  type: track.mimeType || "audio/mpeg",
+                });
+                const blobUrl = URL.createObjectURL(blob);
+                activeAudioUrlRef.current = blobUrl;
+                void startHttpPlayback(blobUrl);
+              }
+            },
+          });
+          remoteClientRef.current = client;
+          client.connect({
+            sessionId: resolved.sessionId,
+            playbackToken: resolved.playbackToken,
+            signalingUrl: resolved.signalingUrl,
+            iceServers: resolved.iceServers,
+            expiresAt: resolved.expiresAt,
+          });
+          setTimeout(() => {
+            if (attempt !== playbackAttemptRef.current || settled) return;
+            settled = true;
+            client.close();
+            if (fallbackUrl) void startHttpPlayback(fallbackUrl);
+          }, 4000);
+          return;
+        }
+
+        if (!fallbackUrl) {
+          throw new Error("Remote stream URL unavailable for this track.");
+        }
+        await startHttpPlayback(fallbackUrl);
       } catch (err) {
         if (attempt !== playbackAttemptRef.current) return;
         setError(
@@ -3854,8 +3920,49 @@ export default function Player() {
 
   useEffect(() => {
     void syncRemotePcLibraryIntoPlayer();
+    const onFocus = () => {
+      if (getStoredOwnifyToken()) void syncRemotePcLibraryIntoPlayer();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Automatically push local/Drive track metadata when signed into Ownify
+  // so every device on the same account stays in sync with zero manual steps.
+  useEffect(() => {
+    if (!getStoredOwnifyToken()) return;
+    const ownCount = tracks.filter((t) => !t.remoteUnifiedTrackId).length;
+    if (ownCount === 0) return;
+    const timer = window.setTimeout(() => {
+      void autoSyncDeviceTracks({
+        apiBase: API_BASE,
+        isAppInstalled,
+        loadedSources,
+        tracks,
+      }).catch(() => {
+        // non-fatal background sync
+      });
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [tracks, loadedSources, isAppInstalled]);
+
+  // Automatically sync playlists, favourites & recently played across devices.
+  useEffect(() => {
+    if (!getStoredOwnifyToken()) return;
+    const timer = window.setTimeout(() => {
+      void autoSyncCollections({
+        apiBase: API_BASE,
+        isAppInstalled,
+        playlists,
+        likedTrackIds,
+        recentTrackIds,
+      }).catch(() => {
+        // non-fatal background sync
+      });
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [playlists, likedTrackIds, recentTrackIds, isAppInstalled]);
 
   useEffect(() => {
     if (!sourceId || !pendingRemoteStreamRef.current || !audioRef.current) return;
@@ -8188,8 +8295,20 @@ export default function Player() {
           setDriveSheetMode("choose");
         }}
         onUserChange={(nextUser) => {
-          if (nextUser) void syncRemotePcLibraryIntoPlayer();
-          else setRemotePcTrackCount(0);
+          if (nextUser) {
+            resetAutoSyncState();
+            void syncRemotePcLibraryIntoPlayer();
+            void autoSyncDeviceTracks({
+              apiBase: API_BASE,
+              isAppInstalled,
+              loadedSources,
+              tracks,
+              force: true,
+            }).catch(() => {});
+          } else {
+            resetAutoSyncState();
+            setRemotePcTrackCount(0);
+          }
         }}
         onAddLocalSource={() => void handlePickLocalFolder(true)}
         onPlayRemoteTrack={(remoteTrack) => {

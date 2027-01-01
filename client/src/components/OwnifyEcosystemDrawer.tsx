@@ -1011,61 +1011,77 @@ export function OwnifyEcosystemDrawer({
                 style={{
                   padding: 12,
                   borderRadius: 10,
-                  background: 'rgba(126,200,255,0.08)',
+                  background: 'rgba(216,243,106,0.08)',
+                  border: '1px solid rgba(216,243,106,0.2)',
                   fontSize: 12,
-                  color: '#c9e6ff',
+                  color: '#f7f3ec',
                   display: 'grid',
                   gap: 8,
                 }}
               >
-                <strong>Desktop Agent — Stream local music to other devices</strong>
-                <p style={{ margin: 0, fontSize: 11 }}>
-                  Create a revocable Desktop Agent token and run <code>desktop-agent/agent.mjs</code>{' '}
-                  on the computer holding your music folder. Audio streams ephemerally through memory
-                  with HTTP Range seeking (zero bytes stored on disk).
+                <strong style={{ color: '#d8f36a' }}>
+                  <i className="fa-solid fa-download" style={{ marginRight: 6 }} aria-hidden="true" />
+                  Ownify Desktop App (No PowerShell needed)
+                </strong>
+                <p style={{ margin: 0, fontSize: 11, color: '#c8ccc3' }}>
+                  Install Ownify Desktop on your PC/Mac, sign in with this same email &amp; password,
+                  and pick your music folder in a normal window. Songs auto-sync and stream peer-to-peer
+                  via WebRTC (with TURN relay fallback).
                 </p>
-                {user && (
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <input
-                      className="modal-input"
-                      style={{ flex: 1, padding: '7px 10px', fontSize: 12 }}
-                      value={agentName}
-                      onChange={(e) => setAgentName(e.target.value)}
-                      placeholder="PC name (e.g. Home PC)"
-                    />
-                    <button
-                      type="button"
-                      className="modal-btn-create"
-                      style={{ padding: '7px 12px', fontSize: 11, whiteSpace: 'nowrap' }}
-                      disabled={busy}
-                      onClick={() => void handleCreateDesktopAgent()}
-                    >
-                      Generate command
-                    </button>
+                <a
+                  href="https://github.com/nVn90/drive-music-player/actions/workflows/desktop-agent.yml"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="modal-btn-create"
+                  style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, textDecoration: 'none', width: 'fit-content', fontSize: 11, padding: '7px 12px' }}
+                >
+                  <i className="fa-brands fa-github" aria-hidden="true" />
+                  Download Desktop Builds (Windows / macOS / Linux)
+                </a>
+                <details style={{ marginTop: 4 }}>
+                  <summary style={{ cursor: 'pointer', fontSize: 11, color: '#9ea39a' }}>
+                    Advanced: Manual CLI agent (optional)
+                  </summary>
+                  <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
+                    {user && (
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <input
+                          className="modal-input"
+                          style={{ flex: 1, padding: '7px 10px', fontSize: 12 }}
+                          value={agentName}
+                          onChange={(e) => setAgentName(e.target.value)}
+                          placeholder="PC name (e.g. Home PC)"
+                        />
+                        <button
+                          type="button"
+                          className="modal-btn-cancel"
+                          style={{ padding: '7px 12px', fontSize: 11, whiteSpace: 'nowrap' }}
+                          disabled={busy}
+                          onClick={() => void handleCreateDesktopAgent()}
+                        >
+                          Generate command
+                        </button>
+                      </div>
+                    )}
+                    {agentSetup && (
+                      <pre
+                        style={{
+                          margin: 0,
+                          padding: 10,
+                          borderRadius: 8,
+                          background: '#0d0f0b',
+                          color: '#d8f36a',
+                          fontSize: 10,
+                          overflowX: 'auto',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-all',
+                        }}
+                      >
+                        {`$env:OWNIFY_SERVER_URL="${window.location.origin}"; $env:OWNIFY_DEVICE_TOKEN="${agentSetup.deviceToken}"; $env:OWNIFY_SESSION_TOKEN="${agentSetup.sessionToken}"; $env:OWNIFY_SOURCE_ID="${agentSetup.sourceId}"; node desktop-agent/agent.mjs "D:\\Path\\To\\Music"`}
+                      </pre>
+                    )}
                   </div>
-                )}
-                {agentSetup && (
-                  <div style={{ display: 'grid', gap: 6 }}>
-                    <small style={{ color: '#d8f36a' }}>
-                      Copy and run in PowerShell inside the repo folder (save the token — shown once):
-                    </small>
-                    <pre
-                      style={{
-                        margin: 0,
-                        padding: 10,
-                        borderRadius: 8,
-                        background: '#0d0f0b',
-                        color: '#d8f36a',
-                        fontSize: 10,
-                        overflowX: 'auto',
-                        whiteSpace: 'pre-wrap',
-                        wordBreak: 'break-all',
-                      }}
-                    >
-                      {`$env:OWNIFY_SERVER_URL="${window.location.origin}"; $env:OWNIFY_DEVICE_TOKEN="${agentSetup.deviceToken}"; $env:OWNIFY_SESSION_TOKEN="${agentSetup.sessionToken}"; $env:OWNIFY_SOURCE_ID="${agentSetup.sourceId}"; node desktop-agent/agent.mjs "D:\\Path\\To\\Music"`}
-                    </pre>
-                  </div>
-                )}
+                </details>
               </div>
             </div>
           )}

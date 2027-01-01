@@ -249,6 +249,8 @@ export function createOwnifyApi(apiBase: string) {
         streamUrl?: string;
         relayUrl?: string;
         signalingUrl?: string;
+        iceServers?: RTCIceServer[];
+        hasTurnRelay?: boolean;
       }>(`/playback/${encodeURIComponent(trackId)}/resolve`, {
         method: 'POST',
         body: JSON.stringify({

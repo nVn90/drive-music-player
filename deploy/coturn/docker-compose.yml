@@ -1,0 +1,18 @@
+# Coturn TURN/STUN Relay for Ownify WebRTC P2P Streaming
+#
+# Deploy on your VPS (Hostinger Docker Manager or `docker compose up -d`).
+# Audio packets transit ephemerally through memory ONLY — never written to disk.
+
+services:
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command:
+      - -c
+      - /etc/coturn/turnserver.conf
+      - --static-auth-secret=${TURN_STATIC_AUTH_SECRET:?Set TURN_STATIC_AUTH_SECRET}
+      - --realm=${TURN_REALM:-turn.scorpionshadow.io}
+      - --external-ip=${TURN_EXTERNAL_IP:?Set VPS public IP}
