@@ -8,7 +8,7 @@ import { verifyPlaybackToken } from '../security/crypto.js';
 // Handles HTTP upgrade, text frame encoding/decoding (<= 1 MiB messages),
 // ping/pong, and clean close without adding an external `ws` dependency.
 
-const WS_GUID = '258EAFA5-E914-47DA-95C5-C5AB0DC85B11';
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 1024 * 1024;
 
 interface WsClient {
@@ -71,7 +71,8 @@ function upgradeToWebSocket(
       'Upgrade: websocket',
       'Connection: Upgrade',
       `Sec-WebSocket-Accept: ${accept}`,
-      '\r\n',
+      '',
+      '',
     ].join('\r\n')
   );
 

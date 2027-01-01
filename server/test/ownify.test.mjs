@@ -28,6 +28,7 @@ import { ApprovedFolderIndex } from '../../desktop-agent/indexer.mjs';
 import { OwnifyDesktopAgent } from '../../desktop-agent/agent.mjs';
 import { signalingHub } from '../dist/realtime/signalingHub.js';
 import { relayBridge } from '../dist/realtime/relayBridge.js';
+import { ownifyStore } from '../dist/db/ownifyStore.js';
 import { router as ownifyAuthRouter } from '../dist/routes/ownifyAuth.js';
 import { router as devicesRouter } from '../dist/routes/devices.js';
 import { libraryRouter, sourcesManageRouter } from '../dist/routes/library.js';
@@ -556,6 +557,44 @@ test('desktop-agent & signalingHub: WS URL normalization, presence tracking & au
     Buffer.alloc(0)
   );
   assert.ok(writtenSig.join('').startsWith('HTTP/1.1 401 Unauthorized'));
+
+  // Regression test: valid /ws/device upgrade must emit EXACTLY \r\n\r\n (never \r\n\r\n\r\n)
+  // before the first WebSocket frame, or strict clients (Node undici/Nginx) abort with 1006.
+  const { user: wsUser } = ownifyStore.registerUser({
+    email: `ws_${Date.now()}@example.com`,
+    password: 'StrongPassword9!',
+  });
+  const { device: wsDev, deviceToken: wsDevTok } = ownifyStore.registerDevice(wsUser.id, {
+    name: 'WS Test PC',
+    kind: 'desktop-agent',
+  });
+  const chunks = [];
+  const validSocket = new Duplex({
+    read() {},
+    write(chunk, _enc, cb) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      cb();
+    },
+  });
+  fakeServer.emit(
+    'upgrade',
+    {
+      url: `/ws/device?token=${encodeURIComponent(wsDevTok)}`,
+      headers: { host: 'localhost:4000', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' },
+    },
+    validSocket,
+    Buffer.alloc(0)
+  );
+  const rawBytes = Buffer.concat(chunks);
+  const headerEnd = rawBytes.indexOf('\r\n\r\n');
+  assert.ok(headerEnd > 0, 'Expected HTTP 101 header terminator');
+  const headerText = rawBytes.subarray(0, headerEnd).toString('utf8');
+  assert.ok(headerText.startsWith('HTTP/1.1 101 Switching Protocols'));
+  assert.ok(headerText.includes('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo='));
+  // First byte immediately after \r\n\r\n MUST be 0x81 (FIN + text frame), NOT 0x0d (\r)
+  assert.equal(rawBytes[headerEnd + 4], 0x81);
+  assert.equal(signalingHub.isDeviceOnline(wsDev.id), true);
+  signalingHub.disconnectDevice(wsDev.id, 'test complete');
 });
 
 // ── 8. Ephemeral Pass-Through Relay Bridge (Option A) ────────────────────────
