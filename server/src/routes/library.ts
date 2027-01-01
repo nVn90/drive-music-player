@@ -1,6 +1,10 @@
 import express, { type Response } from 'express';
 import { ownifyStore, type TrackIngestInput } from '../db/ownifyStore.js';
-import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import {
+  extractBearerToken,
+  requireAuth,
+  type AuthenticatedRequest,
+} from '../middleware/auth.js';
 import { createProviderAdapter, type AvailabilityStatus } from '../providers/contract.js';
 import { signalingHub } from '../realtime/signalingHub.js';
 import * as legacyStore from '../db/memoryStore.js';
@@ -160,17 +164,44 @@ sourcesManageRouter.post('/:id/disconnect', requireAuth, (req: AuthenticatedRequ
 
 // POST /api/library/sources/:id/scan
 // Accepts either:
-//  - { tracks: TrackIngestInput[] } pushed by a browser/local scanner or desktop agent
-//  - empty body on a cloud source backed by a legacySourceId or encrypted connection
-sourcesManageRouter.post('/:id/scan', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const source = ownifyStore.getSource(req.ownifyUser!.id, String(req.params.id));
+//  - Authenticated user session token (`Authorization: Bearer ...`)
+//  - Owning Desktop Agent token (`X-Ownify-Device-Token: ...`)
+sourcesManageRouter.post('/:id/scan', async (req: AuthenticatedRequest, res: Response) => {
+  let userId: string | null = null;
+  let deviceIdFromToken: string | undefined;
+
+  const bearer = extractBearerToken(req);
+  if (bearer) {
+    const auth = ownifyStore.authenticateSessionToken(bearer);
+    if (auth) userId = auth.user.id;
+  }
+
+  const deviceHeader = req.headers['x-ownify-device-token'];
+  if (!userId && typeof deviceHeader === 'string' && deviceHeader.trim()) {
+    const device = ownifyStore.authenticateDeviceToken(deviceHeader.trim());
+    if (device) {
+      userId = device.userId;
+      deviceIdFromToken = device.id;
+    }
+  }
+
+  if (!userId) {
+    res.status(401).json({ error: 'Authentication required. Please sign in to Ownify.' });
+    return;
+  }
+
+  const source = ownifyStore.getSource(userId, String(req.params.id));
   if (!source) {
     res.status(404).json({ error: 'Source not found.' });
     return;
   }
+  if (deviceIdFromToken && source.deviceId !== deviceIdFromToken) {
+    res.status(403).json({ error: 'Device token is not authorized to scan this source.' });
+    return;
+  }
 
   try {
-    ownifyStore.setSourceAvailability(req.ownifyUser!.id, source.id, 'syncing');
+    ownifyStore.setSourceAvailability(userId, source.id, 'syncing');
 
     const body = req.body as {
       tracks?: TrackIngestInput[];
@@ -185,7 +216,7 @@ sourcesManageRouter.post('/:id/scan', requireAuth, async (req: AuthenticatedRequ
     } else if (source.legacySourceId) {
       const legacy = legacyStore.getSource(source.legacySourceId);
       const decryptedToken = source.connectionId
-        ? ownifyStore.getDecryptedCredential(req.ownifyUser!.id, source.connectionId)
+        ? ownifyStore.getDecryptedCredential(userId, source.connectionId)
         : undefined;
       const adapter = createProviderAdapter(
         {
@@ -205,7 +236,7 @@ sourcesManageRouter.post('/:id/scan', requireAuth, async (req: AuthenticatedRequ
       }));
     }
 
-    const result = ownifyStore.upsertSourceTracks(req.ownifyUser!.id, source.id, ingestTracks, {
+    const result = ownifyStore.upsertSourceTracks(userId, source.id, ingestTracks, {
       markMissingUnavailable: Boolean(body?.markMissingUnavailable),
     });
 
@@ -214,10 +245,10 @@ sourcesManageRouter.post('/:id/scan', requireAuth, async (req: AuthenticatedRequ
       added: result.added,
       updated: result.updated,
       linkedDuplicates: result.linkedDuplicates,
-      trackCount: ownifyStore.getSource(req.ownifyUser!.id, source.id)?.trackCount ?? 0,
+      trackCount: ownifyStore.getSource(userId, source.id)?.trackCount ?? 0,
     });
   } catch (err: unknown) {
-    ownifyStore.setSourceAvailability(req.ownifyUser!.id, source.id, 'unavailable');
+    ownifyStore.setSourceAvailability(userId, source.id, 'unavailable');
     res.status(400).json({ error: (err as Error).message });
   }
 });

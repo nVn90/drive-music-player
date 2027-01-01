@@ -60,25 +60,64 @@ export class OwnifyDesktopAgent {
   }
 
   async syncMetadata() {
-    if (!this.sessionToken || !this.sourceId) return null;
+    if (!this.sessionToken || !this.sourceId) {
+      console.warn(
+        '[ownify-agent] skipping metadata sync: OWNIFY_SESSION_TOKEN or OWNIFY_SOURCE_ID is missing. ' +
+        'Regenerate the command in Ownify -> Account -> Devices.'
+      );
+      return null;
+    }
+    console.log('[ownify-agent] scanning approved music folder(s)...');
     const tracks = await this.folderIndex.scanApprovedFolders({
       includeFingerprint: this.includeFingerprint,
     });
-    const res = await fetch(
-      `${this.serverUrl}/api/library/sources/${encodeURIComponent(this.sourceId)}/scan`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.sessionToken}`,
-        },
-        body: JSON.stringify({ tracks, markMissingUnavailable: true }),
-      }
-    );
-    if (!res.ok) {
-      throw new Error(`Metadata sync failed (${res.status})`);
+    console.log(`[ownify-agent] found ${tracks.length} supported audio file(s).`);
+    if (tracks.length === 0) {
+      console.warn('[ownify-agent] no supported audio files found in the approved folder(s).');
+      return { added: 0, updated: 0, linkedDuplicates: 0, trackCount: 0 };
     }
-    return res.json();
+
+    const batchSize = 200;
+    let totalAdded = 0;
+    let totalUpdated = 0;
+    let totalLinked = 0;
+    let lastCount = 0;
+    const totalBatches = Math.ceil(tracks.length / batchSize);
+
+    for (let i = 0; i < tracks.length; i += batchSize) {
+      const chunk = tracks.slice(i, i + batchSize);
+      const batchNum = Math.floor(i / batchSize) + 1;
+      const isLast = i + batchSize >= tracks.length;
+      const res = await fetch(
+        `${this.serverUrl}/api/library/sources/${encodeURIComponent(this.sourceId)}/scan`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Ownify-Device-Token': this.deviceToken,
+            Authorization: `Bearer ${this.sessionToken}`,
+          },
+          body: JSON.stringify({ tracks: chunk, markMissingUnavailable: isLast }),
+        }
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`Metadata sync batch ${batchNum}/${totalBatches} failed (${res.status}): ${errText}`);
+      }
+      const data = await res.json();
+      totalAdded += data.added ?? 0;
+      totalUpdated += data.updated ?? 0;
+      totalLinked += data.linkedDuplicates ?? 0;
+      lastCount = data.trackCount ?? lastCount;
+      console.log(
+        `[ownify-agent] synced batch ${batchNum}/${totalBatches} (+${data.added ?? 0} added, ${data.updated ?? 0} updated, ${data.linkedDuplicates ?? 0} linked)`
+      );
+    }
+
+    console.log(
+      `[ownify-agent] sync complete! ${lastCount} track(s) visible on Ownify (${totalAdded} added, ${totalUpdated} updated, ${totalLinked} linked).`
+    );
+    return { added: totalAdded, updated: totalUpdated, linkedDuplicates: totalLinked, trackCount: lastCount };
   }
 
   start() {
@@ -233,8 +272,11 @@ export class OwnifyDesktopAgent {
 }
 
 // Run as standalone CLI when executed directly
-const isDirectRun =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([a-zA-Z]:)/, '$1'));
+  const isDirectRun = (() => {
+    if (!process.argv[1]) return false;
+    const scriptPath = decodeURIComponent(new URL(import.meta.url).pathname).replace(/^\/([a-zA-Z]:)/, '$1');
+    return path.resolve(process.argv[1]) === path.resolve(scriptPath);
+  })();
 
 if (isDirectRun) {
   const serverUrl = process.env.OWNIFY_SERVER_URL;

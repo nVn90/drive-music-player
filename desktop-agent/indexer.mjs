@@ -143,9 +143,14 @@ export class ApprovedFolderIndex {
           const folderPath = dirPosix === '.' ? '' : dirPosix;
           const externalFileId = makeOpaqueFileId(root.id, relPosix);
 
-          const fingerprint = includeFingerprint
-            ? await computePartialFingerprint(candidate, stat.size)
-            : undefined;
+          let fingerprint;
+          if (includeFingerprint) {
+            try {
+              fingerprint = await computePartialFingerprint(candidate, stat.size);
+            } catch {
+              fingerprint = undefined;
+            }
+          }
 
           this.allowedFiles.set(externalFileId, {
             rootId: root.id,

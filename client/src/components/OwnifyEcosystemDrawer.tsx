@@ -122,6 +122,12 @@ export function OwnifyEcosystemDrawer({
   }, [initialTab, open]);
 
   useEffect(() => {
+    if (!open || tab !== 'library' || !getStoredOwnifyToken()) return;
+    void refreshUnifiedLibrary();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, tab]);
+
+  useEffect(() => {
     if (!open) return;
     const token = getStoredOwnifyToken();
     if (!token) {
@@ -291,11 +297,14 @@ export function OwnifyEcosystemDrawer({
     }
   }
 
-  async function handlePlayUnifiedTrack(trk: OwnifyUnifiedTrack): Promise<void> {
+  async function handlePlayUnifiedTrack(
+    trk: OwnifyUnifiedTrack,
+    preferredSourceRefId?: string
+  ): Promise<void> {
     setBusy(true);
     setErrorMessage(null);
     try {
-      const resolved = await api.resolvePlayback(trk.id);
+      const resolved = await api.resolvePlayback(trk.id, preferredSourceRefId);
       const url = resolved.relayUrl || resolved.streamUrl;
       if (!url) {
         setErrorMessage('No direct stream URL available for this track.');
@@ -808,20 +817,24 @@ export function OwnifyEcosystemDrawer({
                     >
                       {unifiedTracks.map((trk) => {
                         const currentDevId = getStoredDeviceId();
-                        const primaryRef = trk.sources[0];
+                        // Prefer an online remote-desktop source ref over legacy local-browser refs
+                        // when the same song exists in multiple places.
+                        const onlineRemoteRef = trk.sources.find((s) => {
+                          if (s.provider !== 'remote-desktop') return false;
+                          const d = devices.find((dev) => dev.id === s.sourceDeviceId);
+                          return Boolean(d && !d.revokedAt && (d.connectedNow || d.status === 'online'));
+                        });
+                        const cloudRef = trk.sources.find(
+                          (s) => s.provider !== 'local-browser' && s.provider !== 'remote-desktop' && s.availability === 'available'
+                        );
+                        const primaryRef = onlineRemoteRef ?? cloudRef ?? trk.sources[0];
                         const sourceDev = devices.find((d) => d.id === primaryRef?.sourceDeviceId);
                         const isOtherDeviceLocal =
                           primaryRef?.provider === 'local-browser' &&
                           primaryRef.sourceDeviceId &&
                           primaryRef.sourceDeviceId !== currentDevId;
-                        const canPlayRemote =
-                          primaryRef?.provider === 'remote-desktop' &&
-                          Boolean(sourceDev?.connectedNow || sourceDev?.status === 'online') &&
-                          !sourceDev?.revokedAt;
-                        const canPlayCloud =
-                          primaryRef?.provider !== 'local-browser' &&
-                          primaryRef?.provider !== 'remote-desktop' &&
-                          trk.availability === 'available';
+                        const canPlayRemote = Boolean(onlineRemoteRef);
+                        const canPlayCloud = Boolean(cloudRef && !onlineRemoteRef);
                         const statusText = isOtherDeviceLocal
                           ? `On ${sourceDev?.name || 'other device'} (metadata)`
                           : canPlayRemote
@@ -880,7 +893,7 @@ export function OwnifyEcosystemDrawer({
                                   className="modal-btn-create"
                                   style={{ padding: '4px 10px', fontSize: 11 }}
                                   disabled={busy}
-                                  onClick={() => void handlePlayUnifiedTrack(trk)}
+                                  onClick={() => void handlePlayUnifiedTrack(trk, primaryRef?.id)}
                                 >
                                   <i className="fa-solid fa-play" style={{ marginRight: 4 }} aria-hidden="true" />
                                   Play
@@ -958,6 +971,23 @@ export function OwnifyEcosystemDrawer({
                               <span style={{ fontSize: 11, color: badgeColor(effectiveStatus) }}>
                                 {effectiveStatus}
                               </span>
+                              {!dev.revokedAt && (() => {
+                                const devSrc = sources.find((s) => s.deviceId === dev.id);
+                                return devSrc ? (
+                                  <button
+                                    type="button"
+                                    className="modal-btn-cancel"
+                                    style={{ padding: '4px 8px', fontSize: 11 }}
+                                    onClick={() => {
+                                      setLibrarySourceFilter(devSrc.id);
+                                      setTab('library');
+                                      void refreshUnifiedLibrary(libraryQuery, devSrc.id);
+                                    }}
+                                  >
+                                    Songs ({devSrc.trackCount})
+                                  </button>
+                                ) : null;
+                              })()}
                               {!dev.revokedAt && (
                                 <button
                                   type="button"
