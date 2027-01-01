@@ -5065,6 +5065,17 @@ export default function Player() {
                         type="button"
                         className="sidebar-switch-btn"
                         onClick={() => {
+                          setEcosystemTab("library");
+                          setShowEcosystemDrawer(true);
+                          setMobileSidebarOpen(false);
+                        }}
+                      >
+                        <i className="fa-solid fa-compact-disc" /> Unified library
+                      </button>
+                      <button
+                        type="button"
+                        className="sidebar-switch-btn"
+                        onClick={() => {
                           setEcosystemTab("devices");
                           setShowEcosystemDrawer(true);
                           setMobileSidebarOpen(false);
@@ -7974,6 +7985,7 @@ export default function Player() {
         hasGoogleAuth={hasGoogleAuth}
         googleEmail={userProfile?.email}
         loadedSources={loadedSources}
+        loadedTracks={tracks}
         playlists={playlists}
         likedTrackIds={likedTrackIds}
         recentTrackIds={recentTrackIds}

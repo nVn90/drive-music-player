@@ -54,6 +54,36 @@ export interface OwnifySourceRecord {
   updatedAt: number;
 }
 
+export interface OwnifyUnifiedTrack {
+  id: string;
+  title: string;
+  artist?: string;
+  album?: string;
+  format?: string;
+  availability: AvailabilityStatus;
+  sources: Array<{
+    id: string;
+    sourceId: string;
+    provider: string;
+    externalFileId: string;
+    sourceDeviceId?: string;
+    fileName: string;
+    folderPath?: string;
+    size: number;
+    mimeType: string;
+    availability: AvailabilityStatus;
+  }>;
+}
+
+export interface TrackMetadataIngest {
+  externalFileId: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  folderPath?: string;
+  sourceDeviceId?: string;
+}
+
 export interface SyncResponse {
   cursor: number;
   applied?: number;
@@ -205,6 +235,54 @@ export function createOwnifyApi(apiBase: string) {
       return request<{ ok: boolean }>(`/library/sources/${encodeURIComponent(sourceId)}/disconnect`, {
         method: 'POST',
       });
+    },
+    createManagedSource(payload: {
+      provider: string;
+      label: string;
+      deviceId?: string;
+      rootRef?: string;
+      legacySourceId?: string;
+    }) {
+      return request<{ source: OwnifySourceRecord }>('/library/sources', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    },
+    scanManagedSource(
+      sourceId: string,
+      tracks: TrackMetadataIngest[],
+      markMissingUnavailable = true
+    ) {
+      return request<{
+        sourceId: string;
+        added: number;
+        updated: number;
+        linkedDuplicates: number;
+        trackCount: number;
+      }>(`/library/sources/${encodeURIComponent(sourceId)}/scan`, {
+        method: 'POST',
+        body: JSON.stringify({ tracks, markMissingUnavailable }),
+      });
+    },
+    listUnifiedTracks(params?: {
+      q?: string;
+      sourceId?: string;
+      provider?: string;
+      limit?: number;
+      offset?: number;
+    }) {
+      const qs = new URLSearchParams();
+      if (params?.q) qs.set('q', params.q);
+      if (params?.sourceId) qs.set('sourceId', params.sourceId);
+      if (params?.provider) qs.set('provider', params.provider);
+      qs.set('limit', String(params?.limit ?? 100));
+      qs.set('offset', String(params?.offset ?? 0));
+      return request<{
+        items: OwnifyUnifiedTrack[];
+        total: number;
+        limit: number;
+        offset: number;
+      }>(`/library/tracks?${qs.toString()}`);
     },
     pushSync(payload: {
       since: number;

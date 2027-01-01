@@ -10,17 +10,29 @@ import {
   type OwnifyConnection,
   type OwnifyDevice,
   type OwnifySourceRecord,
+  type OwnifyUnifiedTrack,
   type OwnifyUser,
 } from '../services/ownifyApi';
 import { availabilityLabel } from '../providers/musicSource';
 
-export type EcosystemTab = 'account' | 'devices' | 'sources' | 'settings';
+export type EcosystemTab = 'account' | 'library' | 'devices' | 'sources' | 'settings';
 
 interface LocalSourceSummary {
   id: string;
   kind: 'local' | 'remote';
   label: string;
   trackCount: number;
+}
+
+interface LoadedTrackSummary {
+  providerFileId: string;
+  remoteFileId?: string;
+  trackSourceId?: string;
+  localSessionId?: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  folderPath?: string;
 }
 
 interface OwnifyEcosystemDrawerProps {
@@ -31,6 +43,7 @@ interface OwnifyEcosystemDrawerProps {
   hasGoogleAuth: boolean;
   googleEmail?: string;
   loadedSources: LocalSourceSummary[];
+  loadedTracks: LoadedTrackSummary[];
   playlists: Array<{ id: string; name: string; trackIds: string[] }>;
   likedTrackIds: string[];
   recentTrackIds: string[];
@@ -57,6 +70,7 @@ export function OwnifyEcosystemDrawer({
   hasGoogleAuth,
   googleEmail,
   loadedSources,
+  loadedTracks,
   playlists,
   likedTrackIds,
   recentTrackIds,
@@ -71,6 +85,10 @@ export function OwnifyEcosystemDrawer({
   const [devices, setDevices] = useState<OwnifyDevice[]>([]);
   const [sources, setSources] = useState<OwnifySourceRecord[]>([]);
   const [connections, setConnections] = useState<OwnifyConnection[]>([]);
+  const [unifiedTracks, setUnifiedTracks] = useState<OwnifyUnifiedTrack[]>([]);
+  const [unifiedTotal, setUnifiedTotal] = useState(0);
+  const [libraryQuery, setLibraryQuery] = useState('');
+  const [librarySourceFilter, setLibrarySourceFilter] = useState('');
   const [syncCursor, setSyncCursor] = useState<number>(() => getStoredSyncCursor());
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
@@ -105,14 +123,39 @@ export function OwnifyEcosystemDrawer({
       setConnections(me.connections);
       setSyncCursor(me.syncCursor);
       onUserChange?.(me.user);
-      const [devRes, srcRes] = await Promise.all([api.listDevices(), api.listManagedSources()]);
+      const [devRes, srcRes, trkRes] = await Promise.all([
+        api.listDevices(),
+        api.listManagedSources(),
+        api.listUnifiedTracks({
+          q: libraryQuery.trim() || undefined,
+          sourceId: librarySourceFilter || undefined,
+          limit: 200,
+        }),
+      ]);
       setDevices(devRes.devices);
       setSources(srcRes.sources);
       setConnections(srcRes.connections);
+      setUnifiedTracks(trkRes.items);
+      setUnifiedTotal(trkRes.total);
     } catch {
       setStoredOwnifyToken(null);
       setUser(null);
       onUserChange?.(null);
+    }
+  }
+
+  async function refreshUnifiedLibrary(q = libraryQuery, sourceId = librarySourceFilter): Promise<void> {
+    if (!getStoredOwnifyToken()) return;
+    try {
+      const trkRes = await api.listUnifiedTracks({
+        q: q.trim() || undefined,
+        sourceId: sourceId || undefined,
+        limit: 200,
+      });
+      setUnifiedTracks(trkRes.items);
+      setUnifiedTotal(trkRes.total);
+    } catch (err) {
+      setErrorMessage((err as Error).message);
     }
   }
 
@@ -199,12 +242,129 @@ export function OwnifyEcosystemDrawer({
     }
   }
 
+  async function ensureCurrentDeviceRegistered(existingDevices: OwnifyDevice[]): Promise<string> {
+    const stored = getStoredDeviceId();
+    if (stored && existingDevices.some((d) => d.id === stored && !d.revokedAt)) {
+      return stored;
+    }
+    const platform = navigator.platform || 'web';
+    const created = await api.registerDevice({
+      name: deviceName.trim() || (isAppInstalled ? 'Ownify PWA' : 'Ownify Web Browser'),
+      platform,
+      kind: isAppInstalled ? 'mobile-pwa' : 'web',
+      capabilities: ['local-browser', 'http-range', 'webrtc-client'],
+    });
+    setStoredDeviceId(created.device.id);
+    return created.device.id;
+  }
+
+  async function handlePublishCurrentTracks(): Promise<void> {
+    if (!user) return;
+    if (loadedTracks.length === 0) {
+      setErrorMessage('Load a local folder or Google Drive library on this device first.');
+      return;
+    }
+    setBusy(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const deviceId = await ensureCurrentDeviceRegistered(devices);
+      const srcListRes = await api.listManagedSources();
+      const existingSources = srcListRes.sources;
+
+      // Group loaded tracks by their logical source (local session vs remote cloud source)
+      const groups = new Map<
+        string,
+        {
+          provider: string;
+          label: string;
+          legacySourceId?: string;
+          rootRef: string;
+          tracks: LoadedTrackSummary[];
+        }
+      >();
+
+      for (const t of loadedTracks) {
+        const isLocal = Boolean(t.localSessionId);
+        const groupKey = isLocal
+          ? `local:${t.localSessionId}`
+          : `remote:${t.trackSourceId ?? 'cloud'}`;
+        const matchedSource = loadedSources.find((s) =>
+          isLocal ? s.id === t.localSessionId : s.id === t.trackSourceId
+        );
+        if (!groups.has(groupKey)) {
+          groups.set(groupKey, {
+            provider: isLocal ? 'local-browser' : 'google-drive',
+            label: matchedSource?.label ?? (isLocal ? 'Local Folder' : 'Cloud Library'),
+            legacySourceId: !isLocal ? t.trackSourceId : undefined,
+            rootRef: `${deviceId}:${groupKey}`,
+            tracks: [],
+          });
+        }
+        groups.get(groupKey)!.tracks.push(t);
+      }
+
+      let totalAdded = 0;
+      let totalUpdated = 0;
+      let totalLinked = 0;
+
+      for (const group of groups.values()) {
+        let targetSource = existingSources.find(
+          (s) =>
+            s.deviceId === deviceId &&
+            s.provider === group.provider &&
+            s.label === group.label
+        );
+        if (!targetSource) {
+          const created = await api.createManagedSource({
+            provider: group.provider,
+            label: group.label,
+            deviceId,
+            rootRef: group.rootRef,
+            legacySourceId: group.legacySourceId,
+          });
+          targetSource = created.source;
+        }
+
+        // Batch metadata uploads (max 500 per request) — audio bytes NEVER leave the device!
+        const payloadTracks = group.tracks.map((t) => ({
+          externalFileId: t.remoteFileId || t.providerFileId,
+          name: t.name,
+          size: t.size,
+          mimeType: t.mimeType,
+          folderPath: t.folderPath,
+          sourceDeviceId: deviceId,
+        }));
+        for (let i = 0; i < payloadTracks.length; i += 200) {
+          const chunk = payloadTracks.slice(i, i + 200);
+          const scanRes = await api.scanManagedSource(
+            targetSource.id,
+            chunk,
+            i + 200 >= payloadTracks.length
+          );
+          totalAdded += scanRes.added;
+          totalUpdated += scanRes.updated;
+          totalLinked += scanRes.linkedDuplicates;
+        }
+      }
+
+      await refreshAccountState();
+      setStatusMessage(
+        `Synced ${loadedTracks.length} track metadata entries (${totalAdded} added, ${totalUpdated} updated, ${totalLinked} linked). Audio files stayed on their original storage.`
+      );
+    } catch (err) {
+      setErrorMessage((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleSyncNow(): Promise<void> {
     if (!user) return;
     setBusy(true);
     setErrorMessage(null);
     try {
-      const deviceId = getStoredDeviceId() ?? undefined;
+      const deviceId = await ensureCurrentDeviceRegistered(devices);
       const now = Date.now();
       const res = await api.pushSync({
         since: syncCursor,
@@ -305,6 +465,7 @@ export function OwnifyEcosystemDrawer({
           {(
             [
               ['account', 'Account', 'fa-user'],
+              ['library', 'Library', 'fa-compact-disc'],
               ['devices', 'Devices', 'fa-laptop'],
               ['sources', 'Sources', 'fa-cloud'],
               ['settings', 'Settings', 'fa-gear'],
@@ -448,10 +609,19 @@ export function OwnifyEcosystemDrawer({
                   type="button"
                   className="modal-btn-create"
                   disabled={busy}
+                  onClick={() => void handlePublishCurrentTracks()}
+                >
+                  <i className="fa-solid fa-cloud-arrow-up" style={{ marginRight: 6 }} aria-hidden="true" />
+                  Sync this device&apos;s songs ({loadedTracks.length})
+                </button>
+                <button
+                  type="button"
+                  className="modal-btn-cancel"
+                  disabled={busy}
                   onClick={() => void handleSyncNow()}
                 >
                   <i className="fa-solid fa-rotate" style={{ marginRight: 6 }} aria-hidden="true" />
-                  Sync library metadata
+                  Sync playlists &amp; likes
                 </button>
                 <button
                   type="button"
@@ -462,6 +632,163 @@ export function OwnifyEcosystemDrawer({
                   Sign out
                 </button>
               </div>
+            </div>
+          )}
+
+          {tab === 'library' && (
+            <div style={{ display: 'grid', gap: 12 }}>
+              {!user ? (
+                <p style={{ margin: 0, fontSize: 13, color: '#9ea39a' }}>
+                  Sign in to your Ownify account to view synced songs across all of your devices.
+                </p>
+              ) : (
+                <>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="modal-btn-create"
+                      disabled={busy}
+                      onClick={() => void handlePublishCurrentTracks()}
+                    >
+                      <i className="fa-solid fa-cloud-arrow-up" style={{ marginRight: 6 }} aria-hidden="true" />
+                      Sync this device&apos;s songs ({loadedTracks.length})
+                    </button>
+                    <button
+                      type="button"
+                      className="modal-btn-cancel"
+                      disabled={busy}
+                      onClick={() => void refreshUnifiedLibrary()}
+                    >
+                      <i className="fa-solid fa-rotate" style={{ marginRight: 6 }} aria-hidden="true" />
+                      Refresh
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <input
+                      className="modal-input"
+                      style={{ flex: 1, minWidth: 160 }}
+                      placeholder="Search across all devices…"
+                      value={libraryQuery}
+                      onChange={(e) => {
+                        const q = e.target.value;
+                        setLibraryQuery(q);
+                        void refreshUnifiedLibrary(q, librarySourceFilter);
+                      }}
+                    />
+                    <select
+                      className="modal-input"
+                      style={{ width: 'auto', minWidth: 150 }}
+                      value={librarySourceFilter}
+                      onChange={(e) => {
+                        const sid = e.target.value;
+                        setLibrarySourceFilter(sid);
+                        void refreshUnifiedLibrary(libraryQuery, sid);
+                      }}
+                    >
+                      <option value="">All devices &amp; sources</option>
+                      {sources.map((src) => {
+                        const dev = devices.find((d) => d.id === src.deviceId);
+                        return (
+                          <option key={src.id} value={src.id}>
+                            {src.label} {dev ? `(${dev.name})` : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  <div style={{ fontSize: 11, color: '#9ea39a' }}>
+                    Showing {unifiedTracks.length} of {unifiedTotal} unified tracks. Local browser
+                    files on another device appear here as synced metadata; remote audio playback
+                    from another computer requires the optional Ownify Desktop Agent on that machine.
+                  </div>
+
+                  {unifiedTracks.length === 0 ? (
+                    <div
+                      style={{
+                        padding: 16,
+                        borderRadius: 10,
+                        background: 'rgba(255,255,255,0.04)',
+                        fontSize: 12,
+                        color: '#9ea39a',
+                      }}
+                    >
+                      No synced songs yet. On Device 1, load a folder or Google Drive library and
+                      click <strong>Sync this device&apos;s songs</strong>, then open this tab on
+                      Device 2 and click <strong>Refresh</strong>.
+                    </div>
+                  ) : (
+                    <ul
+                      style={{
+                        listStyle: 'none',
+                        margin: 0,
+                        padding: 0,
+                        display: 'grid',
+                        gap: 6,
+                        maxHeight: 340,
+                        overflowY: 'auto',
+                      }}
+                    >
+                      {unifiedTracks.map((trk) => {
+                        const currentDevId = getStoredDeviceId();
+                        const primaryRef = trk.sources[0];
+                        const sourceDev = devices.find((d) => d.id === primaryRef?.sourceDeviceId);
+                        const isOtherDeviceLocal =
+                          primaryRef?.provider === 'local-browser' &&
+                          primaryRef.sourceDeviceId &&
+                          primaryRef.sourceDeviceId !== currentDevId;
+                        const statusText = isOtherDeviceLocal
+                          ? `On ${sourceDev?.name || 'other device'} (metadata)`
+                          : availabilityLabel(trk.availability);
+                        const statusTint = isOtherDeviceLocal ? '#7ec8ff' : badgeColor(trk.availability);
+                        return (
+                          <li
+                            key={trk.id}
+                            style={{
+                              padding: '9px 11px',
+                              borderRadius: 10,
+                              background: 'rgba(255,255,255,0.04)',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 10,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <strong
+                                style={{
+                                  display: 'block',
+                                  fontSize: 13,
+                                  whiteSpace: 'nowrap',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                }}
+                              >
+                                {trk.title}
+                              </strong>
+                              <small style={{ color: '#9ea39a', fontSize: 11 }}>
+                                {[
+                                  trk.artist,
+                                  primaryRef?.folderPath,
+                                  sourceDev?.name || primaryRef?.provider,
+                                  trk.format?.toUpperCase(),
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                                {trk.sources.length > 1 ? ` · ${trk.sources.length} sources` : ''}
+                              </small>
+                            </div>
+                            <span style={{ fontSize: 11, color: statusTint, whiteSpace: 'nowrap' }}>
+                              {statusText}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </>
+              )}
             </div>
           )}
 

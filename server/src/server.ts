@@ -92,7 +92,7 @@ if (!IS_PROD || CLIENT_URL) {
   );
 }
 
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 // ── Liveness / health check ───────────────────────────────────────────────────
 app.get("/healthz", (_req, res) => res.json({ status: "ok" }));
