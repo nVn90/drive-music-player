@@ -50,6 +50,14 @@ interface OwnifyEcosystemDrawerProps {
   onClose: () => void;
   onConnectDrive: () => void;
   onAddLocalSource: () => void;
+  onPlayRemoteTrack?: (track: {
+    id: string;
+    name: string;
+    mimeType: string;
+    size: number;
+    folderPath?: string;
+    streamUrl: string;
+  }) => void;
   onUserChange?: (user: OwnifyUser | null) => void;
 }
 
@@ -77,6 +85,7 @@ export function OwnifyEcosystemDrawer({
   onClose,
   onConnectDrive,
   onAddLocalSource,
+  onPlayRemoteTrack,
   onUserChange,
 }: OwnifyEcosystemDrawerProps) {
   const api = useMemo(() => createOwnifyApi(apiBase), [apiBase]);
@@ -97,6 +106,13 @@ export function OwnifyEcosystemDrawer({
   const [deviceName, setDeviceName] = useState(() =>
     isAppInstalled ? 'Ownify PWA' : 'Ownify Web Browser'
   );
+  const [agentName, setAgentName] = useState('Home PC Agent');
+  const [agentSetup, setAgentSetup] = useState<{
+    deviceId: string;
+    sourceId: string;
+    deviceToken: string;
+    sessionToken: string;
+  } | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -235,6 +251,66 @@ export function OwnifyEcosystemDrawer({
       if (getStoredDeviceId() === id) setStoredDeviceId(null);
       setStatusMessage('Device access revoked.');
       await refreshAccountState();
+    } catch (err) {
+      setErrorMessage((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateDesktopAgent(): Promise<void> {
+    if (!user) return;
+    setBusy(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const reg = await api.registerDevice({
+        name: agentName.trim() || 'Home PC Agent',
+        platform: navigator.platform || 'desktop',
+        kind: 'desktop-agent',
+        capabilities: ['range-read', 'relay-stream', 'sha256-fingerprint'],
+      });
+      const src = await api.createManagedSource({
+        provider: 'remote-desktop',
+        label: `${reg.device.name} Music`,
+        deviceId: reg.device.id,
+        rootRef: `${reg.device.id}:desktop`,
+      });
+      setAgentSetup({
+        deviceId: reg.device.id,
+        sourceId: src.source.id,
+        deviceToken: reg.deviceToken,
+        sessionToken: getStoredOwnifyToken() ?? '',
+      });
+      setStatusMessage('Desktop Agent created! Run the command below on the computer holding your music.');
+      await refreshAccountState();
+    } catch (err) {
+      setErrorMessage((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePlayUnifiedTrack(trk: OwnifyUnifiedTrack): Promise<void> {
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const resolved = await api.resolvePlayback(trk.id);
+      const url = resolved.relayUrl || resolved.streamUrl;
+      if (!url) {
+        setErrorMessage('No direct stream URL available for this track.');
+        return;
+      }
+      const primaryRef = trk.sources.find((s) => s.id === resolved.sourceRefId) ?? trk.sources[0];
+      onPlayRemoteTrack?.({
+        id: trk.id,
+        name: primaryRef?.fileName || trk.title,
+        mimeType: primaryRef?.mimeType || 'audio/mpeg',
+        size: primaryRef?.size || 0,
+        folderPath: primaryRef?.folderPath,
+        streamUrl: url,
+      });
+      onClose();
     } catch (err) {
       setErrorMessage((err as Error).message);
     } finally {
@@ -738,10 +814,25 @@ export function OwnifyEcosystemDrawer({
                           primaryRef?.provider === 'local-browser' &&
                           primaryRef.sourceDeviceId &&
                           primaryRef.sourceDeviceId !== currentDevId;
+                        const canPlayRemote =
+                          primaryRef?.provider === 'remote-desktop' &&
+                          Boolean(sourceDev?.connectedNow || sourceDev?.status === 'online') &&
+                          !sourceDev?.revokedAt;
+                        const canPlayCloud =
+                          primaryRef?.provider !== 'local-browser' &&
+                          primaryRef?.provider !== 'remote-desktop' &&
+                          trk.availability === 'available';
                         const statusText = isOtherDeviceLocal
                           ? `On ${sourceDev?.name || 'other device'} (metadata)`
-                          : availabilityLabel(trk.availability);
-                        const statusTint = isOtherDeviceLocal ? '#7ec8ff' : badgeColor(trk.availability);
+                          : canPlayRemote
+                            ? `Stream from ${sourceDev?.name || 'PC'}`
+                            : availabilityLabel(trk.availability);
+                        const statusTint =
+                          isOtherDeviceLocal || canPlayRemote
+                            ? canPlayRemote
+                              ? '#d8f36a'
+                              : '#7ec8ff'
+                            : badgeColor(trk.availability);
                         return (
                           <li
                             key={trk.id}
@@ -779,9 +870,23 @@ export function OwnifyEcosystemDrawer({
                                 {trk.sources.length > 1 ? ` · ${trk.sources.length} sources` : ''}
                               </small>
                             </div>
-                            <span style={{ fontSize: 11, color: statusTint, whiteSpace: 'nowrap' }}>
-                              {statusText}
-                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <span style={{ fontSize: 11, color: statusTint, whiteSpace: 'nowrap' }}>
+                                {statusText}
+                              </span>
+                              {(canPlayRemote || canPlayCloud) && onPlayRemoteTrack && (
+                                <button
+                                  type="button"
+                                  className="modal-btn-create"
+                                  style={{ padding: '4px 10px', fontSize: 11 }}
+                                  disabled={busy}
+                                  onClick={() => void handlePlayUnifiedTrack(trk)}
+                                >
+                                  <i className="fa-solid fa-play" style={{ marginRight: 4 }} aria-hidden="true" />
+                                  Play
+                                </button>
+                              )}
+                            </div>
                           </li>
                         );
                       })}
@@ -874,19 +979,63 @@ export function OwnifyEcosystemDrawer({
               )}
               <div
                 style={{
-                  padding: 10,
+                  padding: 12,
                   borderRadius: 10,
                   background: 'rgba(126,200,255,0.08)',
                   fontSize: 12,
                   color: '#c9e6ff',
+                  display: 'grid',
+                  gap: 8,
                 }}
               >
-                <strong>Optional Desktop Agent (Remote Local Music)</strong>
-                <p style={{ margin: '4px 0 0', fontSize: 11 }}>
-                  Browser PWAs cannot persistently serve local files to other devices. Run the optional
-                  Ownify Desktop Agent (<code>desktop-agent/</code>) on your computer to stream approved
-                  local folders over WebRTC (with TURN relay fallback) when that computer is online.
+                <strong>Desktop Agent — Stream local music to other devices</strong>
+                <p style={{ margin: 0, fontSize: 11 }}>
+                  Create a revocable Desktop Agent token and run <code>desktop-agent/agent.mjs</code>{' '}
+                  on the computer holding your music folder. Audio streams ephemerally through memory
+                  with HTTP Range seeking (zero bytes stored on disk).
                 </p>
+                {user && (
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      className="modal-input"
+                      style={{ flex: 1, padding: '7px 10px', fontSize: 12 }}
+                      value={agentName}
+                      onChange={(e) => setAgentName(e.target.value)}
+                      placeholder="PC name (e.g. Home PC)"
+                    />
+                    <button
+                      type="button"
+                      className="modal-btn-create"
+                      style={{ padding: '7px 12px', fontSize: 11, whiteSpace: 'nowrap' }}
+                      disabled={busy}
+                      onClick={() => void handleCreateDesktopAgent()}
+                    >
+                      Generate command
+                    </button>
+                  </div>
+                )}
+                {agentSetup && (
+                  <div style={{ display: 'grid', gap: 6 }}>
+                    <small style={{ color: '#d8f36a' }}>
+                      Copy and run in PowerShell inside the repo folder (save the token — shown once):
+                    </small>
+                    <pre
+                      style={{
+                        margin: 0,
+                        padding: 10,
+                        borderRadius: 8,
+                        background: '#0d0f0b',
+                        color: '#d8f36a',
+                        fontSize: 10,
+                        overflowX: 'auto',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-all',
+                      }}
+                    >
+                      {`$env:OWNIFY_SERVER_URL="${window.location.origin}"; $env:OWNIFY_DEVICE_TOKEN="${agentSetup.deviceToken}"; $env:OWNIFY_SESSION_TOKEN="${agentSetup.sessionToken}"; $env:OWNIFY_SOURCE_ID="${agentSetup.sourceId}"; node desktop-agent/agent.mjs "D:\\Path\\To\\Music"`}
+                    </pre>
+                  </div>
+                )}
               </div>
             </div>
           )}

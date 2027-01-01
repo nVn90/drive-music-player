@@ -196,6 +196,13 @@ class SignalingHub {
     return this.deviceSockets.has(deviceId);
   }
 
+  sendToDevice(deviceId: string, message: Record<string, unknown>): boolean {
+    const client = this.deviceSockets.get(deviceId);
+    if (!client) return false;
+    client.send(message);
+    return true;
+  }
+
   disconnectDevice(deviceId: string, reason = 'Device revoked'): void {
     const client = this.deviceSockets.get(deviceId);
     if (client) {

@@ -236,6 +236,27 @@ export function createOwnifyApi(apiBase: string) {
         method: 'POST',
       });
     },
+    resolvePlayback(trackId: string, preferredSourceRefId?: string) {
+      return request<{
+        sessionId: string;
+        playbackToken: string;
+        expiresAt: number;
+        transport: 'local-direct' | 'http-range' | 'webrtc' | 'relay';
+        provider: string;
+        sourceRefId: string;
+        externalFileId: string;
+        targetDeviceId?: string;
+        streamUrl?: string;
+        relayUrl?: string;
+        signalingUrl?: string;
+      }>(`/playback/${encodeURIComponent(trackId)}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({
+          preferredSourceRefId,
+          deviceId: getStoredDeviceId() ?? undefined,
+        }),
+      });
+    },
     createManagedSource(payload: {
       provider: string;
       label: string;

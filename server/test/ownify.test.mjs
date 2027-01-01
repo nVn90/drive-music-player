@@ -27,6 +27,7 @@ import { listFiles as localListFiles, streamFile as localStreamFile } from '../d
 import { ApprovedFolderIndex } from '../../desktop-agent/indexer.mjs';
 import { OwnifyDesktopAgent } from '../../desktop-agent/agent.mjs';
 import { signalingHub } from '../dist/realtime/signalingHub.js';
+import { relayBridge } from '../dist/realtime/relayBridge.js';
 import { router as ownifyAuthRouter } from '../dist/routes/ownifyAuth.js';
 import { router as devicesRouter } from '../dist/routes/devices.js';
 import { libraryRouter, sourcesManageRouter } from '../dist/routes/library.js';
@@ -555,4 +556,111 @@ test('desktop-agent & signalingHub: WS URL normalization, presence tracking & au
     Buffer.alloc(0)
   );
   assert.ok(writtenSig.join('').startsWith('HTTP/1.1 401 Unauthorized'));
+});
+
+// ── 8. Ephemeral Pass-Through Relay Bridge (Option A) ────────────────────────
+
+test('relayBridge: pipes agent byte range straight to listener, rejects unauthorized & replay', async () => {
+  const { Readable } = await import('node:stream');
+  const http = await import('node:http');
+
+  function makeReq(headers = {}, bodyBuf = Buffer.alloc(0)) {
+    const req = new Readable({ read() {} });
+    if (bodyBuf.length > 0) req.push(bodyBuf);
+    req.push(null);
+    return Object.assign(req, { headers });
+  }
+
+  function makeRes() {
+    const chunks = [];
+    const headers = {};
+    const res = new http.ServerResponse({ method: 'GET', url: '/' });
+    res.set = (k, v) => {
+      headers[k.toLowerCase()] = v;
+      return res;
+    };
+    res.status = (code) => {
+      res.statusCode = code;
+      return res;
+    };
+    res.json = (obj) => {
+      chunks.push(Buffer.from(JSON.stringify(obj)));
+      res.end();
+      return res;
+    };
+    res.write = (chunk) => {
+      if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      return true;
+    };
+    const done = new Promise((resolve) => {
+      const origEnd = res.end.bind(res);
+      res.end = (chunk) => {
+        if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        origEnd();
+        resolve({ status: res.statusCode, headers, body: Buffer.concat(chunks) });
+        return res;
+      };
+    });
+    return { res, done };
+  }
+
+  const listenerReq = makeReq();
+  const listener = makeRes();
+  relayBridge.register({
+    requestId: 'rly_test_1',
+    userId: 'usr_owner',
+    targetDeviceId: 'dev_pc',
+    fileName: 'track.flac',
+    fallbackMime: 'audio/flac',
+    listenerReq,
+    listenerRes: listener.res,
+  });
+
+  // Wrong device MUST be rejected with 403 and NOT claim the request
+  const intruderReq = makeReq();
+  const intruderRes = makeRes();
+  relayBridge.handleAgentUpload(
+    'rly_test_1',
+    { id: 'dev_evil', userId: 'usr_owner' },
+    intruderReq,
+    intruderRes.res
+  );
+  assert.equal((await intruderRes.done).status, 403);
+
+  // Authorized device streams bytes directly into listener response
+  const audioBytes = Buffer.from('FLAC_STREAM_PAYLOAD_BYTES_123456');
+  const agentReq = makeReq(
+    {
+      'x-ownify-audio-mime': 'audio/flac',
+      'x-ownify-total-size': '100',
+      'x-ownify-range-start': '0',
+      'x-ownify-range-end': String(audioBytes.length - 1),
+    },
+    audioBytes
+  );
+  const agentRes = makeRes();
+  relayBridge.handleAgentUpload(
+    'rly_test_1',
+    { id: 'dev_pc', userId: 'usr_owner' },
+    agentReq,
+    agentRes.res
+  );
+
+  const [listenerOut, agentOut] = await Promise.all([listener.done, agentRes.done]);
+  assert.equal(agentOut.status, 200);
+  assert.equal(listenerOut.status, 206);
+  assert.equal(listenerOut.headers['content-type'], 'audio/flac');
+  assert.equal(listenerOut.headers['content-range'], `bytes 0-${audioBytes.length - 1}/100`);
+  assert.deepEqual(listenerOut.body, audioBytes);
+
+  // Replay of single-use requestId MUST return 404
+  const replayReq = makeReq();
+  const replayRes = makeRes();
+  relayBridge.handleAgentUpload(
+    'rly_test_1',
+    { id: 'dev_pc', userId: 'usr_owner' },
+    replayReq,
+    replayRes.res
+  );
+  assert.equal((await replayRes.done).status, 404);
 });

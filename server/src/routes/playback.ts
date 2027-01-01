@@ -1,9 +1,11 @@
-import express, { type Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import { ownifyStore } from '../db/ownifyStore.js';
-import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
-import { createPlaybackToken, hashToken } from '../security/crypto.js';
+import { requireAuth, requireDeviceAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import { createPlaybackToken, hashToken, randomId, verifyPlaybackToken } from '../security/crypto.js';
 import { buildIceServers } from '../realtime/iceConfig.js';
 import { signalingHub } from '../realtime/signalingHub.js';
+import { relayBridge } from '../realtime/relayBridge.js';
+import { STREAM_CHUNK_SIZE } from '../providers/streamRange.js';
 
 export const router = express.Router();
 
@@ -99,25 +101,112 @@ router.post('/:trackId/resolve', requireAuth, (req: AuthenticatedRequest, res: R
   });
 
   const ice = transport === 'webrtc' ? buildIceServers(userId) : undefined;
+  const effectiveTransport =
+    transport === 'webrtc' && !ice?.hasTurnRelay ? 'relay' : transport;
   const streamUrl =
     transport === 'http-range' && sourceRecord?.legacySourceId
       ? `/api/sources/${encodeURIComponent(sourceRecord.legacySourceId)}/stream/${encodeURIComponent(selected.externalFileId)}`
+      : undefined;
+  const relayUrl =
+    transport === 'webrtc'
+      ? `/api/playback/relay/${encodeURIComponent(session.id)}?token=${encodeURIComponent(playbackToken)}`
       : undefined;
 
   res.json({
     sessionId: session.id,
     playbackToken,
     expiresAt,
-    transport,
+    transport: effectiveTransport,
     provider: selected.provider,
     sourceRefId: selected.id,
     externalFileId: selected.externalFileId,
     targetDeviceId: selected.sourceDeviceId,
     streamUrl,
+    relayUrl,
     signalingUrl: transport === 'webrtc' ? '/ws/signaling' : undefined,
     iceServers: ice?.iceServers,
     hasTurnRelay: ice?.hasTurnRelay,
   });
+});
+
+// GET /api/playback/relay/:sessionId?token=<short-lived-playback-token>
+// Ephemeral HTTP Range pass-through relay backed by an online Desktop Agent.
+// Zero bytes are stored on server disk.
+router.get('/relay/:sessionId', (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const bearer =
+    typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+  const token = bearer || (typeof req.query.token === 'string' ? req.query.token : '');
+  const payload = verifyPlaybackToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Invalid or expired playback token.' });
+    return;
+  }
+
+  const session = ownifyStore.getPlaybackSession(String(req.params.sessionId));
+  if (!session || session.id !== payload.sid || session.userId !== payload.sub) {
+    res.status(403).json({ error: 'Playback session unauthorized or expired.' });
+    return;
+  }
+
+  const targetDeviceId = session.targetDeviceId;
+  const ref = ownifyStore.getSourceFileRef(session.userId, session.sourceRefId);
+  if (!targetDeviceId || !ref || !signalingHub.isDeviceOnline(targetDeviceId)) {
+    res.status(503).json({ error: 'Source desktop agent is currently offline.' });
+    return;
+  }
+
+  // Parse requested byte range and bound chunk size to 1 MiB for fast seeking
+  const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+  let start = 0;
+  let end = Math.min(STREAM_CHUNK_SIZE - 1, ref.size > 0 ? ref.size - 1 : STREAM_CHUNK_SIZE - 1);
+  const suffixMatch = /^bytes=-(\d+)$/i.exec(rawRange);
+  if (suffixMatch && ref.size > 0) {
+    const suffixLen = Math.min(Number(suffixMatch[1]), STREAM_CHUNK_SIZE);
+    start = Math.max(0, ref.size - suffixLen);
+    end = ref.size - 1;
+  } else {
+    const match = /^bytes=(\d+)-(\d*)$/i.exec(rawRange);
+    if (match) {
+      start = Math.max(0, Number(match[1]));
+      const reqEnd = match[2] ? Number(match[2]) : start + STREAM_CHUNK_SIZE - 1;
+      end = Math.min(reqEnd, start + STREAM_CHUNK_SIZE - 1);
+      if (ref.size > 0) end = Math.min(end, ref.size - 1);
+    }
+  }
+
+  const requestId = randomId('rly');
+  relayBridge.register({
+    requestId,
+    userId: session.userId,
+    targetDeviceId,
+    fileName: ref.fileName,
+    fallbackMime: ref.mimeType,
+    listenerReq: req,
+    listenerRes: res,
+  });
+
+  const sent = signalingHub.sendToDevice(targetDeviceId, {
+    type: 'relay_range_request',
+    requestId,
+    sessionId: session.id,
+    fileId: ref.externalFileId,
+    start,
+    maxBytes: Math.max(1, end - start + 1),
+  });
+  if (!sent) {
+    relayBridge.cancel(requestId);
+    res.status(503).json({ error: 'Source desktop agent disconnected.' });
+  }
+});
+
+// POST /api/playback/relay-upload/:requestId
+// Called exclusively by the authorized Desktop Agent to stream requested bytes
+// directly to the waiting listener HTTP response.
+router.post('/relay-upload/:requestId', requireDeviceAuth, (req: AuthenticatedRequest, res: Response) => {
+  relayBridge.handleAgentUpload(String(req.params.requestId), req.ownifyDevice!, req, res);
 });
 
 // GET /api/playback/sessions/:sessionId

@@ -17,6 +17,7 @@
  */
 
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { ApprovedFolderIndex } from './indexer.mjs';
 
 const HEARTBEAT_INTERVAL_MS = 25_000;
@@ -113,6 +114,8 @@ export class OwnifyDesktopAgent {
         console.log(`[ownify-agent] connected as device ${msg.deviceId}`);
       } else if (msg.type === 'playback_request') {
         this.handlePlaybackRequest(msg);
+      } else if (msg.type === 'relay_range_request') {
+        void this.handleRelayRangeRequest(msg);
       }
     });
 
@@ -130,6 +133,36 @@ export class OwnifyDesktopAgent {
     ws.addEventListener('error', () => {
       // Close handler schedules exponential backoff reconnect
     });
+  }
+
+  async handleRelayRangeRequest(msg) {
+    const { requestId, fileId, start = 0, maxBytes = 1024 * 1024 } = msg;
+    if (!requestId || !fileId) return;
+    try {
+      const result = await this.folderIndex.openRangeStream(fileId, start, maxBytes);
+      const bodyStream = result.stream ? Readable.toWeb(result.stream) : new Uint8Array(0);
+      const uploadRes = await fetch(
+        `${this.serverUrl}/api/playback/relay-upload/${encodeURIComponent(requestId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'X-Ownify-Device-Token': this.deviceToken,
+            'Content-Type': 'application/octet-stream',
+            'X-Ownify-Audio-Mime': result.mimeType,
+            'X-Ownify-Total-Size': String(result.totalSize),
+            'X-Ownify-Range-Start': String(result.start),
+            'X-Ownify-Range-End': String(result.end),
+          },
+          body: bodyStream,
+          ...(result.stream ? { duplex: 'half' } : {}),
+        }
+      );
+      if (!uploadRes.ok) {
+        console.warn(`[ownify-agent] relay upload ${requestId} failed (${uploadRes.status})`);
+      }
+    } catch (err) {
+      console.warn(`[ownify-agent] rejected relay request ${requestId}: ${err.message}`);
+    }
   }
 
   handlePlaybackRequest(msg) {

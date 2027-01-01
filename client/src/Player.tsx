@@ -433,6 +433,7 @@ export default function Player() {
   const loadedSourcesRef = useRef<LoadedSourceEntry[]>([]);
   const [loadedSources, setLoadedSources] = useState<LoadedSourceEntry[]>([]);
   const [showAddSourceModal, setShowAddSourceModal] = useState(false);
+  const pendingRemoteStreamRef = useRef<string | null>(null);
   const [showEcosystemDrawer, setShowEcosystemDrawer] = useState(false);
   const [ecosystemTab, setEcosystemTab] = useState<EcosystemTab>("account");
   const [recentTrackIds, setRecentTrackIds] = useState<string[]>(() => {
@@ -3710,6 +3711,17 @@ export default function Player() {
       setDriveSheetError(msg);
     }
   }
+
+  useEffect(() => {
+    if (!sourceId || !pendingRemoteStreamRef.current || !audioRef.current) return;
+    const url = pendingRemoteStreamRef.current;
+    pendingRemoteStreamRef.current = null;
+    audioRef.current.src = url;
+    audioRef.current.load();
+    void audioRef.current.play().catch((err) => {
+      setError(`Remote playback failed: ${(err as Error).message}`);
+    });
+  }, [sourceId]);
 
   function getGreeting() {
     const hour = new Date().getHours();
@@ -7997,6 +8009,30 @@ export default function Player() {
           setDriveSheetMode("choose");
         }}
         onAddLocalSource={() => void handlePickLocalFolder(true)}
+        onPlayRemoteTrack={(remoteTrack) => {
+          const fakeTrack: Track = {
+            providerFileId: remoteTrack.id,
+            name: remoteTrack.name,
+            size: remoteTrack.size,
+            mimeType: remoteTrack.mimeType,
+            folderPath: remoteTrack.folderPath,
+          };
+          setError(null);
+          setDecodingStatus(null);
+          setCurrent(fakeTrack);
+          setShowMobileQueue(false);
+          if (!sourceId || !audioRef.current) {
+            pendingRemoteStreamRef.current = remoteTrack.streamUrl;
+            setSourceId(`relay:${remoteTrack.id}`);
+            navigate("/player");
+            return;
+          }
+          audioRef.current.src = remoteTrack.streamUrl;
+          audioRef.current.load();
+          void audioRef.current.play().catch((err) => {
+            setError(`Remote playback failed: ${(err as Error).message}`);
+          });
+        }}
       />
     </>
   );
