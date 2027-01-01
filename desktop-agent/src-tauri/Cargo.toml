@@ -2,7 +2,7 @@
 name = "ownify-desktop-agent"
 version = "0.1.0"
 edition = "2021"
-description = "Ownify Desktop — GUI companion app that signs into your Ownify account, indexes approved folders, and streams local music securely to your other devices."
+description = "Ownify Desktop — standalone GUI companion app that signs into Ownify, indexes approved folders, and streams local music securely to your other devices."
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -11,12 +11,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
 base64 = "0.22"
 sha2 = "0.10"
-# Full native WebRTC P2P data-channel & OS keychain crates (enable when building full P2P media pump):
-# keyring = "3"
-# notify = "7"
-# tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
-# webrtc = "0.12"
+url = "2"

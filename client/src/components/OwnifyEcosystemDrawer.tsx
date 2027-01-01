@@ -14,6 +14,17 @@ import {
   type OwnifyUser,
 } from '../services/ownifyApi';
 import { availabilityLabel } from '../providers/musicSource';
+import {
+  isTauriDesktop,
+  nativeAddApprovedFolder,
+  nativeAttachSession,
+  nativeGetStatus,
+  nativeRegisterDevice,
+  nativeScanAndSyncFolders,
+  nativeStartStream,
+  nativeStopStream,
+  type NativeAgentStatus,
+} from '../services/nativeDesktopBridge';
 
 export type EcosystemTab = 'account' | 'library' | 'devices' | 'sources' | 'settings';
 
@@ -113,6 +124,9 @@ export function OwnifyEcosystemDrawer({
     deviceToken: string;
     sessionToken: string;
   } | null>(null);
+  const inDesktopApp = useMemo(() => isTauriDesktop(), []);
+  const [nativeStatus, setNativeStatus] = useState<NativeAgentStatus | null>(null);
+  const [nativeFolderPath, setNativeFolderPath] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -138,6 +152,69 @@ export function OwnifyEcosystemDrawer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  useEffect(() => {
+    if (!open || !inDesktopApp) return;
+    const refreshNative = async () => {
+      try {
+        const st = await nativeGetStatus();
+        if (st) {
+          setNativeStatus(st);
+          setNativeFolderPath((prev) => prev || st.default_music_dir || '');
+        }
+      } catch {
+        // ignore bridge read errors
+      }
+    };
+    void refreshNative();
+    const timer = window.setInterval(() => void refreshNative(), 4000);
+    return () => window.clearInterval(timer);
+  }, [open, inDesktopApp]);
+
+  function resolveServerOrigin(): string {
+    if (/^https?:\/\//i.test(apiBase)) {
+      return apiBase.replace(/\/api\/?$/, '');
+    }
+    return window.location.origin;
+  }
+
+  async function handleNativeAddAndStreamFolder(): Promise<void> {
+    if (!user) {
+      setErrorMessage('Sign in to your Ownify account first.');
+      return;
+    }
+    const targetPath = nativeFolderPath.trim();
+    if (!targetPath) {
+      setErrorMessage('Enter a music folder path on this computer.');
+      return;
+    }
+    setBusy(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const token = getStoredOwnifyToken();
+      if (!token) throw new Error('Please sign in first.');
+      await nativeAttachSession(resolveServerOrigin(), token);
+
+      let st = await nativeGetStatus();
+      if (!st?.device_id) {
+        await nativeRegisterDevice(agentName.trim() || 'Ownify Desktop PC');
+      }
+      const added = await nativeAddApprovedFolder(targetPath);
+      const count = await nativeScanAndSyncFolders();
+      await nativeStartStream();
+      st = await nativeGetStatus();
+      setNativeStatus(st);
+      setStatusMessage(
+        `Added "${added.label}" and synced ${count} song(s)! Streaming live to all your Ownify devices.`
+      );
+      await refreshAccountState();
+    } catch (err) {
+      setErrorMessage((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function refreshAccountState(): Promise<void> {
     try {
       const me = await api.me();
@@ -145,6 +222,12 @@ export function OwnifyEcosystemDrawer({
       setConnections(me.connections);
       setSyncCursor(me.syncCursor);
       onUserChange?.(me.user);
+      if (inDesktopApp) {
+        const tok = getStoredOwnifyToken();
+        if (tok) {
+          void nativeAttachSession(resolveServerOrigin(), tok).catch(() => {});
+        }
+      }
       const [devRes, srcRes, trkRes] = await Promise.all([
         api.listDevices(),
         api.listManagedSources(),
@@ -1007,6 +1090,116 @@ export function OwnifyEcosystemDrawer({
                   )}
                 </>
               )}
+              {inDesktopApp && (
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    background: 'rgba(216,243,106,0.1)',
+                    border: '1px solid rgba(216,243,106,0.28)',
+                    fontSize: 12,
+                    color: '#f7f3ec',
+                    display: 'grid',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ color: '#d8f36a' }}>
+                      <i className="fa-solid fa-desktop" style={{ marginRight: 6 }} aria-hidden="true" />
+                      This Computer — Native Streaming
+                    </strong>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        color: nativeStatus?.stream_connected
+                          ? '#d8f36a'
+                          : nativeStatus?.stream_running
+                            ? '#f5c451'
+                            : '#9ea39a',
+                      }}
+                    >
+                      {nativeStatus?.stream_connected
+                        ? 'Streaming online'
+                        : nativeStatus?.stream_running
+                          ? 'Connecting…'
+                          : 'Stopped'}
+                    </span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 11, color: '#c8ccc3' }}>
+                    Choose a folder on this computer to stream directly to your phone and other
+                    devices — zero PowerShell, zero Node.js required.
+                  </p>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <input
+                      className="modal-input"
+                      style={{ flex: 1, minWidth: 180, padding: '7px 10px', fontSize: 12 }}
+                      value={nativeFolderPath}
+                      onChange={(e) => setNativeFolderPath(e.target.value)}
+                      placeholder="e.g. C:\Users\You\Music"
+                    />
+                    <button
+                      type="button"
+                      className="modal-btn-create"
+                      style={{ padding: '7px 12px', fontSize: 11, whiteSpace: 'nowrap' }}
+                      disabled={busy || !user}
+                      onClick={() => void handleNativeAddAndStreamFolder()}
+                    >
+                      Add &amp; Stream Folder
+                    </button>
+                  </div>
+                  {nativeStatus && nativeStatus.approved_folders.length > 0 && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {nativeStatus.approved_folders.map((f) => (
+                        <span
+                          key={f.id}
+                          style={{
+                            fontSize: 11,
+                            padding: '3px 8px',
+                            borderRadius: 999,
+                            background: 'rgba(255,255,255,0.08)',
+                          }}
+                        >
+                          {f.label}
+                        </span>
+                      ))}
+                      <span style={{ fontSize: 11, color: '#9ea39a' }}>
+                        · {nativeStatus.last_synced_count} tracks synced
+                      </span>
+                    </div>
+                  )}
+                  {nativeStatus?.device_id && (
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {nativeStatus.stream_running ? (
+                        <button
+                          type="button"
+                          className="modal-btn-cancel"
+                          style={{ padding: '4px 10px', fontSize: 11 }}
+                          onClick={() => {
+                            void nativeStopStream().then(() => nativeGetStatus()).then((s) => s && setNativeStatus(s));
+                          }}
+                        >
+                          Stop streaming
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="modal-btn-cancel"
+                          style={{ padding: '4px 10px', fontSize: 11 }}
+                          onClick={() => {
+                            void nativeStartStream().then(() => nativeGetStatus()).then((s) => s && setNativeStatus(s));
+                          }}
+                        >
+                          Resume streaming
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {nativeStatus?.last_error && (
+                    <small style={{ color: '#ff7d6e' }}>{nativeStatus.last_error}</small>
+                  )}
+                </div>
+              )}
+
               <div
                 style={{
                   padding: 12,
