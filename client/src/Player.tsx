@@ -50,11 +50,96 @@ const AUTO_LIBS_ORDER_KEY = "cloudsound.auto-libs-order";
 const ACTIVE_SOURCE_KEY = "cloudsound.active-source";
 const LAST_SOURCE_ID_KEY = "cloudsound.last-source-id";
 const LAST_CACHED_TRACK_KEY = "cloudsound.last-cached-track";
+const LAST_PLAYBACK_STATE_KEY = "cloudsound.last-playback-state";
 const USER_PROFILE_KEY = "cloudsound.user-profile";
 const REFRESH_TOKEN_KEY = "cloudsound.refresh-token";
 const VOLUME_KEY = "cloudsound.volume";
 const SHOW_BANNER_KEY = "cloudsound.show-banner";
 const DEFAULT_VOLUME = 0.2;
+const PLAYBACK_SAVE_INTERVAL_MS = 2000;
+
+interface PersistedPlaybackState {
+  sourceKey: string;
+  trackId: string;
+  remoteFileId?: string;
+  name?: string;
+  position: number;
+  duration?: number;
+  selectedView?: string;
+  selectedSubfolder?: string;
+  shuffle?: boolean;
+  repeatMode?: RepeatMode;
+  savedAt: number;
+}
+
+function readPersistedPlaybackState(): PersistedPlaybackState | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(LAST_PLAYBACK_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedPlaybackState>;
+    if (
+      !parsed ||
+      typeof parsed.sourceKey !== "string" ||
+      typeof parsed.trackId !== "string" ||
+      !parsed.trackId
+    ) {
+      return null;
+    }
+    const position =
+      typeof parsed.position === "number" &&
+      Number.isFinite(parsed.position) &&
+      parsed.position >= 0
+        ? parsed.position
+        : 0;
+    const duration =
+      typeof parsed.duration === "number" &&
+      Number.isFinite(parsed.duration) &&
+      parsed.duration > 0
+        ? parsed.duration
+        : undefined;
+    const repeatMode: RepeatMode | undefined =
+      parsed.repeatMode === "none" ||
+      parsed.repeatMode === "all" ||
+      parsed.repeatMode === "one"
+        ? parsed.repeatMode
+        : undefined;
+    return {
+      sourceKey: parsed.sourceKey,
+      trackId: parsed.trackId,
+      remoteFileId:
+        typeof parsed.remoteFileId === "string"
+          ? parsed.remoteFileId
+          : undefined,
+      name: typeof parsed.name === "string" ? parsed.name : undefined,
+      position,
+      duration,
+      selectedView:
+        typeof parsed.selectedView === "string"
+          ? parsed.selectedView
+          : undefined,
+      selectedSubfolder:
+        typeof parsed.selectedSubfolder === "string"
+          ? parsed.selectedSubfolder
+          : undefined,
+      shuffle:
+        typeof parsed.shuffle === "boolean" ? parsed.shuffle : undefined,
+      repeatMode,
+      savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedPlaybackState(state: PersistedPlaybackState): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(LAST_PLAYBACK_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage errors (private mode / quota)
+  }
+}
 
 function detectIosDevice(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -192,8 +277,12 @@ export default function Player() {
   const [selectedView, setSelectedView] = useState("all");
   const [selectedSubfolder, setSelectedSubfolder] = useState("");
   const [showFolderBar, setShowFolderBar] = useState(false);
-  const [shuffle, setShuffle] = useState(false);
-  const [repeatMode, setRepeatMode] = useState<RepeatMode>("none");
+  const [shuffle, setShuffle] = useState<boolean>(
+    () => readPersistedPlaybackState()?.shuffle ?? false,
+  );
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>(
+    () => readPersistedPlaybackState()?.repeatMode ?? "none",
+  );
   const [sortMode, setSortMode] = useState<SortMode>("custom");
   const [sourceKey, setSourceKey] = useState<string>(() => {
     return localStorage.getItem(ACTIVE_SOURCE_KEY) || "";
@@ -408,6 +497,10 @@ export default function Player() {
   }, [trackListContainer]);
 
   useEffect(() => {
+    if (skipNextSubfolderResetRef.current) {
+      skipNextSubfolderResetRef.current = false;
+      return;
+    }
     setSelectedSubfolder("");
   }, [selectedView]);
 
@@ -466,14 +559,19 @@ export default function Player() {
               setSourceId(cachedSourceId);
               setSourceKey(active);
               setSourceAuthenticated(Boolean(savedRefreshToken));
-              setSelectedView("all");
-              setSelectedSubfolder("");
               const nextTracks = mergeSourceIntoLibrary(
                 taggedTracks,
                 entry,
                 false,
               );
               syncSavedTrackOrder(nextTracks, active);
+              if (
+                !restorePlaybackStateForLibrary(nextTracks, active) &&
+                !currentRef.current
+              ) {
+                setSelectedView("all");
+                setSelectedSubfolder("");
+              }
               return true;
             })
             .catch(() => restoreFull())
@@ -603,6 +701,188 @@ export default function Player() {
   const mediaSourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const pausedPositionRef = useRef<number>(0);
   const pendingSeekRef = useRef<number | null>(null);
+  const pendingRestoreRef = useRef<PersistedPlaybackState | null>(
+    readPersistedPlaybackState(),
+  );
+  const skipNextSubfolderResetRef = useRef(false);
+  const currentRef = useRef<Track | null>(null);
+  const currentTimeRef = useRef<number>(0);
+  const durationRef = useRef<number>(0);
+  const sourceKeyRef = useRef<string>(sourceKey);
+  const selectedViewRef = useRef<string>(selectedView);
+  const selectedSubfolderRef = useRef<string>(selectedSubfolder);
+  const shuffleRef = useRef<boolean>(shuffle);
+  const repeatModeRef = useRef<RepeatMode>(repeatMode);
+  const playlistsRef = useRef<Playlist[]>(playlists);
+  const lastPlaybackSaveTsRef = useRef<number>(0);
+
+  currentRef.current = current;
+  currentTimeRef.current = currentTime;
+  durationRef.current = duration;
+  sourceKeyRef.current = sourceKey;
+  selectedViewRef.current = selectedView;
+  selectedSubfolderRef.current = selectedSubfolder;
+  shuffleRef.current = shuffle;
+  repeatModeRef.current = repeatMode;
+  playlistsRef.current = playlists;
+
+  function clearPersistedPlaybackState(): void {
+    pendingRestoreRef.current = null;
+    if (typeof window === "undefined") return;
+    try {
+      localStorage.removeItem(LAST_PLAYBACK_STATE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function persistPlaybackState(overrides?: {
+    track?: Track | null;
+    sourceKey?: string;
+    position?: number;
+    duration?: number;
+    selectedView?: string;
+    selectedSubfolder?: string;
+    shuffle?: boolean;
+    repeatMode?: RepeatMode;
+  }): void {
+    const track =
+      overrides && "track" in overrides ? overrides.track : currentRef.current;
+    if (!track) return;
+    if (pendingRestoreRef.current && !(overrides && "track" in overrides)) {
+      return;
+    }
+    const activeKey =
+      overrides?.sourceKey ||
+      sourceKeyRef.current ||
+      localStorage.getItem(ACTIVE_SOURCE_KEY) ||
+      "";
+    if (!activeKey) return;
+
+    const audio = audioRef.current;
+    const rawPos =
+      typeof overrides?.position === "number"
+        ? overrides.position
+        : audio && audio.src && audio.readyState > 0 && Number.isFinite(audio.currentTime)
+          ? audio.currentTime
+          : pausedPositionRef.current || currentTimeRef.current;
+    const position = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 0;
+
+    const rawDur =
+      typeof overrides?.duration === "number"
+        ? overrides.duration
+        : durationRef.current > 0
+          ? durationRef.current
+          : audio && Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration
+            : 0;
+    const savedDuration = rawDur > 0 ? rawDur : undefined;
+
+    writePersistedPlaybackState({
+      sourceKey: activeKey,
+      trackId: track.providerFileId,
+      remoteFileId: getTrackRemoteFileId(track) || undefined,
+      name: track.name,
+      position,
+      duration: savedDuration,
+      selectedView: overrides?.selectedView ?? selectedViewRef.current,
+      selectedSubfolder:
+        overrides?.selectedSubfolder ?? selectedSubfolderRef.current,
+      shuffle: overrides?.shuffle ?? shuffleRef.current,
+      repeatMode: overrides?.repeatMode ?? repeatModeRef.current,
+      savedAt: Date.now(),
+    });
+    lastPlaybackSaveTsRef.current = Date.now();
+  }
+
+  function restorePlaybackStateForLibrary(
+    nextTracks: Track[],
+    activeKey: string,
+  ): boolean {
+    const saved = pendingRestoreRef.current;
+    if (!saved) return false;
+    if (saved.sourceKey !== activeKey) {
+      clearPersistedPlaybackState();
+      return false;
+    }
+
+    const matched =
+      nextTracks.find((t) => t.providerFileId === saved.trackId) ??
+      (saved.remoteFileId
+        ? nextTracks.find((t) => getTrackRemoteFileId(t) === saved.remoteFileId)
+        : undefined) ??
+      (saved.name ? nextTracks.find((t) => t.name === saved.name) : undefined);
+
+    if (!matched) {
+      pendingRestoreRef.current = null;
+      return false;
+    }
+
+    const savedView = saved.selectedView;
+    const viewIsValid =
+      savedView === "all" ||
+      savedView === "liked" ||
+      (typeof savedView === "string" &&
+        playlistsRef.current.some((p) => p.id === savedView));
+    if (viewIsValid && savedView) {
+      if (savedView !== selectedViewRef.current && saved.selectedSubfolder) {
+        skipNextSubfolderResetRef.current = true;
+      }
+      setSelectedView(savedView);
+      setSelectedSubfolder(saved.selectedSubfolder ?? "");
+    } else {
+      setSelectedView("all");
+      setSelectedSubfolder("");
+    }
+    if (typeof saved.shuffle === "boolean") setShuffle(saved.shuffle);
+    if (saved.repeatMode) setRepeatMode(saved.repeatMode);
+
+    const savedDuration =
+      saved.duration && saved.duration > 0 ? saved.duration : 0;
+    let restoredPosition = saved.position > 0 ? saved.position : 0;
+    if (savedDuration > 0 && restoredPosition >= Math.max(0, savedDuration - 1)) {
+      restoredPosition = 0;
+    }
+
+    currentRef.current = matched;
+    currentTimeRef.current = restoredPosition;
+    durationRef.current = savedDuration;
+    pausedPositionRef.current = restoredPosition;
+    pendingSeekRef.current = restoredPosition > 0 ? restoredPosition : null;
+    setCurrent(matched);
+    setIsPlaying(false);
+    setCurrentTime(restoredPosition);
+    setDuration(savedDuration);
+    pendingRestoreRef.current = null;
+    return true;
+  }
+
+  function applyPendingSeek(
+    audio: HTMLAudioElement,
+    isFinalAttempt: boolean,
+  ): void {
+    if (pendingSeekRef.current === null) return;
+    const rawTarget = pendingSeekRef.current;
+    const nextDuration = audio.duration;
+    const target =
+      Number.isFinite(nextDuration) && nextDuration > 0
+        ? Math.min(rawTarget, Math.max(0, nextDuration - 0.1))
+        : rawTarget;
+    if (target <= 0) {
+      pendingSeekRef.current = null;
+      return;
+    }
+    try {
+      audio.currentTime = Math.max(0, target);
+      if (isFinalAttempt || Math.abs(audio.currentTime - target) < 1.5) {
+        pendingSeekRef.current = null;
+      }
+    } catch {
+      if (isFinalAttempt) {
+        pendingSeekRef.current = null;
+      }
+    }
+  }
 
   // On iOS Safari/PWA, HTMLMediaElement.volume is read-only (always 1.0).
   // Routing audio through a Web Audio GainNode gives real software volume control.
@@ -762,6 +1042,33 @@ export default function Player() {
     };
   }, []);
 
+  useEffect(() => {
+    const flushPlaybackState = () => {
+      if (pendingRestoreRef.current) return;
+      persistPlaybackState();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushPlaybackState();
+      }
+    };
+    window.addEventListener("pagehide", flushPlaybackState);
+    window.addEventListener("beforeunload", flushPlaybackState);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", flushPlaybackState);
+      window.removeEventListener("beforeunload", flushPlaybackState);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (pendingRestoreRef.current || !currentRef.current) return;
+    persistPlaybackState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedView, selectedSubfolder, shuffle, repeatMode]);
+
   function getTrackLocalSession(
     track: Track | null | undefined,
   ): LocalLibrarySession | null {
@@ -891,8 +1198,20 @@ export default function Player() {
       0,
       Math.min(maxTime, (audio.currentTime || currentTime) + seconds),
     );
-    audio.currentTime = nextTime;
+    if (audio.readyState > 0) {
+      try {
+        audio.currentTime = nextTime;
+      } catch {
+        // will be applied when playback loads
+      }
+    }
+    pausedPositionRef.current = nextTime;
+    currentTimeRef.current = nextTime;
+    if (audio.readyState === 0) {
+      pendingSeekRef.current = nextTime;
+    }
     setCurrentTime(nextTime);
+    persistPlaybackState({ position: nextTime });
   }
 
   function cyclePlaybackRate(): void {
@@ -1395,13 +1714,7 @@ export default function Player() {
       localSessionsRef.current.set(session.id, session);
       setLocalSession(session);
       setSourceId(session.id);
-      setCurrent(null);
-      setIsPlaying(false);
-      setCurrentTime(0);
-      setDuration(0);
       setSourceKey(session.id);
-      setSelectedView("all");
-      setSelectedSubfolder("");
       setAuthRequired(false);
       setLocalPermissionPrompt(null);
       setError(null);
@@ -1413,6 +1726,16 @@ export default function Player() {
       localStorage.setItem(ACTIVE_SOURCE_KEY, session.id);
       const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
       syncSavedTrackOrder(nextTracks, session.id);
+      if (!restorePlaybackStateForLibrary(nextTracks, session.id)) {
+        setCurrent(null);
+        setIsPlaying(false);
+        setCurrentTime(0);
+        setDuration(0);
+        pausedPositionRef.current = 0;
+        pendingSeekRef.current = null;
+        setSelectedView("all");
+        setSelectedSubfolder("");
+      }
     } else {
       localSessionsRef.current.set(session.id, session);
       if (!localSession) setLocalSession(session);
@@ -1565,6 +1888,9 @@ export default function Player() {
       setIsPlaying(false);
       setCurrentTime(0);
       setDuration(0);
+      pausedPositionRef.current = 0;
+      pendingSeekRef.current = null;
+      clearPersistedPlaybackState();
     }
     const remainingLocal =
       Array.from(localSessionsRef.current.values())[0] ?? null;
@@ -1643,6 +1969,7 @@ export default function Player() {
     cancelPendingLastTrackCache();
     lastCachedKeyRef.current = null;
     localStorage.removeItem(LAST_CACHED_TRACK_KEY);
+    clearPersistedPlaybackState();
     void clearCachedLastTrack();
     localSessionsRef.current.clear();
     loadedSourcesRef.current = [];
@@ -1818,10 +2145,18 @@ export default function Player() {
         if (nextSourceId) {
           localStorage.setItem(LAST_SOURCE_ID_KEY, nextSourceId);
         }
-        setSelectedView("all");
-        setSelectedSubfolder("");
         const nextTracks = mergeSourceIntoLibrary(taggedTracks, entry, false);
         syncSavedTrackOrder(nextTracks, connectedSourceKey);
+        if (!restorePlaybackStateForLibrary(nextTracks, connectedSourceKey)) {
+          setCurrent(null);
+          setIsPlaying(false);
+          setCurrentTime(0);
+          setDuration(0);
+          pausedPositionRef.current = 0;
+          pendingSeekRef.current = null;
+          setSelectedView("all");
+          setSelectedSubfolder("");
+        }
       } else {
         if (!sourceId) setSourceId(nextSourceId || null);
         if (!sourceKey) {
@@ -2134,7 +2469,15 @@ export default function Player() {
       options.startTime > 0
         ? options.startTime
         : null;
+    pendingRestoreRef.current = null;
     pendingSeekRef.current = startTime;
+    pausedPositionRef.current = startTime ?? 0;
+    currentTimeRef.current = startTime ?? 0;
+    persistPlaybackState({
+      track,
+      position: startTime ?? 0,
+      duration: startTime ? durationRef.current : 0,
+    });
     const trackLocal = getTrackLocalSession(track);
     const remoteFileId = getTrackRemoteFileId(track);
 
@@ -2292,6 +2635,7 @@ export default function Player() {
     const audio = audioRef.current;
     if (!audio) return;
     pausedPositionRef.current = audio.currentTime || currentTime;
+    persistPlaybackState({ position: pausedPositionRef.current });
     audio.pause();
     const isTrackLocal = Boolean(current && getTrackLocalSession(current));
     if (!isTrackLocal && !activeAudioUrlRef.current) {
@@ -2402,11 +2746,9 @@ export default function Player() {
         }
         return;
       }
-      pendingSeekRef.current = pausedPositionRef.current;
-      audioRef.current.src = streamUrl(current);
-      audioRef.current.load();
-      ensureIosAudioGraph();
-      audioRef.current.play().catch(() => setIsPlaying(false));
+      const resumeAt =
+        pausedPositionRef.current || audioRef.current.currentTime || currentTime;
+      void playTrack(current, { startTime: resumeAt });
     } else {
       pausePlayback();
     }
@@ -2949,8 +3291,19 @@ export default function Player() {
   function handleSeek(event: React.ChangeEvent<HTMLInputElement>): void {
     const nextTime = Number(event.target.value);
     if (!Number.isFinite(nextTime) || nextTime < 0) return;
-    if (audioRef.current) audioRef.current.currentTime = nextTime;
+    if (audioRef.current && audioRef.current.readyState > 0) {
+      try {
+        audioRef.current.currentTime = nextTime;
+      } catch {
+        // will apply when playback loads
+      }
+    } else {
+      pendingSeekRef.current = nextTime;
+    }
+    pausedPositionRef.current = nextTime;
+    currentTimeRef.current = nextTime;
     setCurrentTime(nextTime);
+    persistPlaybackState({ position: nextTime });
   }
 
   function handleVolume(event: React.ChangeEvent<HTMLInputElement>): void {
@@ -3152,6 +3505,7 @@ export default function Player() {
             onClick={() => {
               localStorage.removeItem(ACTIVE_SOURCE_KEY);
               localStorage.removeItem(LAST_SOURCE_ID_KEY);
+              clearPersistedPlaybackState();
               setIsInitializing(false);
               navigate("/login");
             }}
@@ -6492,37 +6846,41 @@ export default function Player() {
                   onPause={() => setIsPlaying(false)}
                   onTimeUpdate={(event) => {
                     const nextTime = event.currentTarget.currentTime;
-                    setCurrentTime(
-                      Number.isFinite(nextTime) && nextTime >= 0 ? nextTime : 0,
-                    );
+                    const safeTime =
+                      Number.isFinite(nextTime) && nextTime >= 0 ? nextTime : 0;
+                    currentTimeRef.current = safeTime;
+                    setCurrentTime(safeTime);
+                    if (
+                      pendingSeekRef.current === null &&
+                      !event.currentTarget.paused &&
+                      Date.now() - lastPlaybackSaveTsRef.current >=
+                        PLAYBACK_SAVE_INTERVAL_MS
+                    ) {
+                      pausedPositionRef.current = safeTime;
+                      persistPlaybackState({ position: safeTime });
+                    }
                   }}
                   onLoadedMetadata={(event) => {
                     const nextDuration = event.currentTarget.duration;
-                    setDuration(
+                    const safeDuration =
                       Number.isFinite(nextDuration) && nextDuration > 0
                         ? nextDuration
-                        : 0,
-                    );
-                    if (pendingSeekRef.current !== null) {
-                      const target =
-                        Number.isFinite(nextDuration) && nextDuration > 0
-                          ? Math.min(pendingSeekRef.current, Math.max(0, nextDuration - 0.1))
-                          : pendingSeekRef.current;
-                      try {
-                        event.currentTarget.currentTime = Math.max(0, target);
-                      } catch {
-                        // ignore seek failures on early metadata
-                      }
-                      pendingSeekRef.current = null;
-                    }
+                        : 0;
+                    durationRef.current = safeDuration;
+                    setDuration(safeDuration);
+                    applyPendingSeek(event.currentTarget, false);
+                  }}
+                  onCanPlay={(event) => {
+                    applyPendingSeek(event.currentTarget, true);
                   }}
                   onDurationChange={(event) => {
                     const nextDuration = event.currentTarget.duration;
-                    setDuration(
+                    const safeDuration =
                       Number.isFinite(nextDuration) && nextDuration > 0
                         ? nextDuration
-                        : 0,
-                    );
+                        : 0;
+                    durationRef.current = safeDuration;
+                    setDuration(safeDuration);
                   }}
                 />
 
